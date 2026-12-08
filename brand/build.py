@@ -307,6 +307,91 @@ def spec_sheet():
     return svg("".join(out), W, H)
 
 
+# ── plates ───────────────────────────────────────────────────────────────────
+
+def _inline(svg_text):
+    """(inner, viewBox) of a generated svg, so it can be embedded and scaled."""
+    m = re.search(r'viewBox="([^"]+)"', svg_text)
+    inner = svg_text[svg_text.index(">") + 1:svg_text.rindex("</svg>")]
+    return inner, [float(v) for v in m.group(1).replace(",", " ").split()]
+
+
+def embed(svg_text, cx, cy, target_w):
+    inner, (vx, vy, vw, vh) = _inline(svg_text)
+    k = target_w / vw
+    return (f'<g transform="translate({cx - (vx + vw / 2) * k:.2f},{cy - (vy + vh / 2) * k:.2f}) '
+            f'scale({k:.5f})">{inner}</g>')
+
+
+def plate(w, h, bg, inner, filename=None):
+    return svg(f'<rect width="{w}" height="{h}" fill="{bg}"/>' + inner, w, h)
+
+
+def corner_ticks(w, h, color=GUIDE, inset=48, length=24):
+    out = []
+    for cx, cy, dx, dy in [(inset, inset, 1, 1), (w - inset, inset, -1, 1),
+                           (inset, h - inset, 1, -1), (w - inset, h - inset, -1, -1)]:
+        out.append(hair(cx, cy, cx + length * dx, cy, color))
+        out.append(hair(cx, cy, cx, cy + length * dy, color))
+    return "".join(out)
+
+
+def plate_mark():
+    W = H = 1200
+    mx, my = 600, 548
+    out = [corner_ticks(W, H)]
+    x0, y0, x1, y1 = BOX
+    out.append(f'<rect x="{mx - 280}" y="{my - 280}" width="560" height="560" fill="none" '
+               f'stroke="{GUIDE}" stroke-width="1" stroke-dasharray="3 6"/>')
+    out.append(embed(mark_svg(), mx, my, 560))
+    out.append(label("símbolo", 96, 1092, 14, "#6B6B70", 90))
+    out.append(label("ø 560 · medianiz 44 · eixo 44 · 13°", 1104, 1092, 14, "#6B6B70", 20, anchor="end"))
+    return plate(W, H, PAPER, "".join(out))
+
+
+def plate_lockup(dark=False):
+    W, H = 1600, 760
+    out = [corner_ticks(W, H, PAPER if dark else GUIDE)]
+    out.append(embed(lockup(dark), 800, 348, 1000))
+    fg = PAPER if dark else INK
+    muted = "#8A8A90" if dark else "#6B6B70"
+    out.append(label("logotipo", 110, 660, 14, muted, 90))
+    out.append(label("newsreader italic · 1,08 das maiúsculas · 0,36 de espaço", 1490, 660, 14, muted, 20, anchor="end"))
+    return plate(W, H, INK if dark else PAPER, "".join(out))
+
+
+def plate_palette():
+    W, H = 1600, 560
+    out = [f'<rect width="{W}" height="{H}" fill="{PAPER}"/>']
+    chips = [("papel", PAPER, "#F4F2EC"), ("nanquim", INK, "#18181C"),
+             ("azul não-fotográfico", BLUE, "#9BD3EA"), ("guia", GUIDE, "#86C6E3")]
+    x, y, cw, ch, gap = 110, 104, 321, 240, 32
+    for i, (name, color, hexv) in enumerate(chips):
+        cx = x + i * (cw + gap)
+        stroke = f' stroke="{GUIDE}" stroke-width="1"' if color == PAPER else ""
+        out.append(f'<rect x="{cx}" y="{y}" width="{cw}" height="{ch}" fill="{color}"{stroke}/>')
+        out.append(label(name, cx, y + ch + 44, 19, INK, 10))
+        out.append(label(hexv, cx, y + ch + 72, 14, "#6B6B70", 100))
+    out.append(label("a paleta", 110, 64, 14, "#6B6B70", 90))
+    return plate(W, H, PAPER, "".join(out))
+
+
+def plate_icons():
+    W, H = 1600, 620
+    out = [f'<rect width="{W}" height="{H}" fill="{PAPER}"/>']
+    items = [(256, icon_large()), (128, icon_large()), (64, icon_small()), (32, icon_small())]
+    gap = 84
+    x = (W - (sum(s for s, _ in items) + gap * (len(items) - 1))) / 2
+    base = 430
+    for size, src in items:
+        out.append(embed(src, x + size / 2, base - size / 2, size))
+        out.append(label(str(size), x + size / 2, base + 44, 13, "#6B6B70", 60, anchor="middle"))
+        x += size + gap
+    out.append(label("o ícone", 110, 64, 14, "#6B6B70", 90))
+    out.append(label("a partir de 32 px, icon-small: peça maior, medianizes mais grossas", 1490, 560, 14, "#6B6B70", 20, anchor="end"))
+    return plate(W, H, PAPER, "".join(out))
+
+
 # ── write ────────────────────────────────────────────────────────────────────
 
 def main():
@@ -320,6 +405,11 @@ def main():
         "icon.svg": icon_large(),
         "icon-small.svg": icon_small(),
         "spec.svg": spec_sheet(),
+        "plate-mark.svg": plate_mark(),
+        "plate-lockup.svg": plate_lockup(),
+        "plate-lockup-dark.svg": plate_lockup(dark=True),
+        "plate-palette.svg": plate_palette(),
+        "plate-icons.svg": plate_icons(),
     }
     for name, text in files.items():
         (BRAND / name).write_text(text)
