@@ -1,0 +1,419 @@
+//! The studios of techne: a hub, five crafts, and the works that join them.
+//!
+//! Each studio keeps its own state. The app draws one at a time; a studio
+//! opens a document by leaving the suite (the note tab takes over), and a
+//! product goes to a work through the small "enviar para obra" dialog.
+
+pub mod audio;
+pub mod bridge;
+pub mod chrome;
+pub mod cinema;
+pub mod dev;
+pub mod download;
+pub mod home;
+pub mod lace;
+pub mod literature;
+pub mod print;
+pub mod visual;
+
+use std::path::Path;
+use techne_core::techne::{Asset, Studio as Craft, WorkKind, Works};
+
+/// Which screen of the suite is open.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Kind {
+    Home,
+    Literature,
+    Visual,
+    Cinema,
+    Audio,
+    Dev,
+}
+
+impl Kind {
+    pub fn craft(self) -> Option<Craft> {
+        match self {
+            Kind::Home => None,
+            Kind::Literature => Some(Craft::Literature),
+            Kind::Visual => Some(Craft::Visual),
+            Kind::Cinema => Some(Craft::Cinema),
+            Kind::Audio => Some(Craft::Audio),
+            Kind::Dev => Some(Craft::Dev),
+        }
+    }
+
+    pub fn from_craft(c: Craft) -> Kind {
+        match c {
+            Craft::Literature => Kind::Literature,
+            Craft::Visual => Kind::Visual,
+            Craft::Cinema => Kind::Cinema,
+            Craft::Audio => Kind::Audio,
+            Craft::Dev => Kind::Dev,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Kind::Home => "techne",
+            Kind::Literature => "literature studio",
+            Kind::Visual => "visual studio",
+            Kind::Cinema => "cinema studio",
+            Kind::Audio => "audio studio",
+            Kind::Dev => "dev studio",
+        }
+    }
+}
+
+/// The new-work dialog's fields.
+#[derive(Clone, Debug)]
+pub struct NewWork {
+    pub title: String,
+    pub kind: WorkKind,
+    pub brief: String,
+}
+
+impl Default for NewWork {
+    fn default() -> Self {
+        NewWork { title: String::new(), kind: WorkKind::Book, brief: String::new() }
+    }
+}
+
+pub struct Studio {
+    pub kind: Kind,
+    pub works: Works,
+    /// The work open in the hub, if any.
+    pub work: Option<String>,
+    pub new_work: Option<NewWork>,
+    pub visual: visual::Visual,
+    pub lace: lace::Lace,
+    pub literature: literature::Literature,
+    pub cinema: cinema::Cinema,
+    pub audio: audio::Audio,
+    pub dev: dev::Dev,
+    pub bridge: bridge::Bridge,
+    /// A product waiting for the work it goes to.
+    pub pending_asset: Option<Asset>,
+    /// The registry changed and must be written before the frame ends.
+    pub works_dirty: bool,
+    pub toast: Option<String>,
+}
+
+impl Studio {
+    pub fn new(root: &Path) -> Studio {
+        let mut st = Studio {
+            kind: Kind::Home,
+            works: Works::load(root),
+            work: None,
+            new_work: None,
+            visual: visual::Visual::default(),
+            lace: lace::Lace::default(),
+            literature: literature::Literature::default(),
+            cinema: cinema::Cinema::default(),
+            audio: audio::Audio::default(),
+            dev: dev::Dev::default(),
+            bridge: bridge::Bridge::default(),
+            pending_asset: None,
+            works_dirty: false,
+            toast: None,
+        };
+        st.refresh(root);
+        if let Ok(tab) = std::env::var("TECHNE_VISUAL_TAB") {
+            st.visual.tab = match tab.as_str() {
+                "3d" | "model" => visual::Tab::Model,
+                "mesh" | "malha" => visual::Tab::Mesh,
+                "light" | "luz" => visual::Tab::Light,
+                "renda" | "lace" => visual::Tab::Lace,
+                "print" | "retícula" | "retinula" => visual::Tab::Print,
+                _ => visual::Tab::Studio,
+            };
+        }
+        if let Ok(view) = std::env::var("TECHNE_LACE_VIEW") {
+            st.lace.view = match view.as_str() {
+                "plano" | "plan" | "2d" => lace::View::Plan,
+                _ => lace::View::ThreeD,
+            };
+        }
+        if let Ok(style) = std::env::var("TECHNE_LACE_STYLE") {
+            let key = style.to_lowercase().replace('é', "e").replace('ç', "c");
+            let picked = match key.as_str() {
+                "chantilly" => Some(techne_core::lace::Style::Chantilly),
+                "guipure" => Some(techne_core::lace::Style::Guipure),
+                "alencon" => Some(techne_core::lace::Style::Alencon),
+                "cluny" => Some(techne_core::lace::Style::Cluny),
+                "crochet" => Some(techne_core::lace::Style::Crochet),
+                "eyelet" => Some(techne_core::lace::Style::Eyelet),
+                "pointesprit" | "point d'esprit" => Some(techne_core::lace::Style::PointEsprit),
+                _ => None,
+            };
+            if let Some(style) = picked {
+                st.lace.spec = techne_core::lace::LaceSpec::preset(style);
+                st.lace.dirty = true;
+                st.lace.doc = None;
+            }
+        }
+        if let Ok(id) = std::env::var("TECHNE_WORK") {
+            if st.works.find(&id).is_some() {
+                st.work = Some(id);
+            }
+        }
+        st
+    }
+
+    pub fn refresh(&mut self, root: &Path) {
+        self.visual.refresh(root);
+        self.lace.refresh(root);
+        self.cinema.refresh(root);
+        self.audio.refresh(root);
+        self.dev.refresh(root);
+    }
+
+    pub fn save(&mut self, root: &Path) {
+        self.visual.save();
+        if self.visual.mesh_dirty {
+            self.visual.mesh_save(root);
+        }
+        self.cinema.save(root);
+        self.audio.save(root);
+        self.dev.save(root);
+        if self.works_dirty {
+            if let Err(e) = self.works.save(root) {
+                self.toast = Some(format!("Não foi possível salvar as obras: {e}"));
+            } else {
+                self.works_dirty = false;
+            }
+        }
+    }
+
+    pub fn open_work(&mut self, id: &str) {
+        self.work = Some(id.to_string());
+        self.kind = Kind::Home;
+    }
+
+    /// Writes the work registry if a dialog or a studio changed it.
+    pub fn save_works_if_dirty(&mut self, root: Option<&Path>) {
+        if !self.works_dirty {
+            return;
+        }
+        let Some(root) = root else { return };
+        if let Err(e) = self.works.save(root) {
+            self.toast = Some(format!("Não foi possível salvar as obras: {e}"));
+        } else {
+            self.works_dirty = false;
+        }
+    }
+
+    /// The product each studio would offer now, by craft.
+    pub fn asset_for(&self, craft: Craft, root: &Path) -> Option<Asset> {
+        match craft {
+            Craft::Literature => {
+                let rel = self.literature.library.selected.clone()?;
+                let title = std::fs::read_to_string(root.join(&rel))
+                    .ok()
+                    .and_then(|text| techne_core::scriptorium::sheet::split(&text).0)
+                    .and_then(|fm| fm.get("titulo").and_then(|t| t.as_str()).map(str::to_string))
+                    .unwrap_or_else(|| techne_core::scriptorium::book::title_from_name(&rel));
+                Some(Asset::new(craft, rel, title, "manuscrito"))
+            }
+            Craft::Visual => {
+                if self.visual.tab == visual::Tab::Lace {
+                    if let Some(rel) = self.lace.rel.clone() {
+                        let title = rel.rsplit('/').next().unwrap_or(&rel).trim_end_matches(".obj").to_string();
+                        return Some(Asset::new(craft, rel, title, "renda 3D"));
+                    }
+                }
+                if self.visual.tab == visual::Tab::Mesh {
+                    if let Some(rel) = self.visual.mesh_rel.clone() {
+                        let title = rel.rsplit('/').next().unwrap_or(&rel).trim_end_matches(".obj").to_string();
+                        return Some(Asset::new(craft, rel, title, "malha 3D"));
+                    }
+                }
+                let model = || {
+                    let rel = self.visual.model_rel.clone()?;
+                    let title = rel.rsplit('/').next().unwrap_or(&rel).trim_end_matches(".glb").to_string();
+                    Some(Asset::new(craft, rel, title, "modelo 3D"))
+                };
+                if self.visual.tab == visual::Tab::Model {
+                    if let Some(a) = model() {
+                        return Some(a);
+                    }
+                }
+                if let Some(rel) = self.visual.path.clone() {
+                    return Some(Asset::new(craft, rel.clone(), self.visual.title(), "storyboard"));
+                }
+                model()
+            }
+            Craft::Cinema => {
+                let rel = self.cinema.rel.clone()?;
+                let mp4 = techne_core::compositor::Comp::export_rel(&rel);
+                let path = if root.join(&mp4).is_file() { mp4 } else { rel };
+                Some(Asset::new(craft, path, self.cinema.comp.name.clone(), "montagem"))
+            }
+            Craft::Audio => {
+                let rel = self.audio.selected.clone()?;
+                let title = rel.rsplit('/').next().unwrap_or(&rel).rsplit_once('.').map(|x| x.0.to_string()).unwrap_or_else(|| rel.clone());
+                Some(Asset::new(craft, rel, title, "áudio"))
+            }
+            Craft::Dev => {
+                if let Some(rel) = self.dev.pcb_rel.clone() {
+                    let kicad = rel.trim_end_matches(".json").to_string() + ".kicad_pcb";
+                    let path = if root.join(&kicad).is_file() { kicad } else { rel };
+                    return Some(Asset::new(craft, path, self.dev.pcb.name.clone(), "placa"));
+                }
+                let folder = self.dev.folder.clone()?;
+                let title = folder.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "projeto".into());
+                Some(Asset::new(craft, folder.to_string_lossy().into_owned(), title, "projeto"))
+            }
+        }
+    }
+
+    /// Adds the current product of `craft` to a work.
+    pub fn send(&mut self, root: &Path, work: &str, craft: Craft) -> bool {
+        let Some(asset) = self.asset_for(craft, root) else { return false };
+        let Some(w) = self.works.find_mut(work) else { return false };
+        if asset.role.is_empty() {
+            let role = w.role_of(craft).to_string();
+            let mut asset = asset;
+            asset.role = role;
+            w.add(asset);
+        } else {
+            w.add(asset);
+        }
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0);
+        w.updated = now;
+        self.works_dirty = true;
+        true
+    }
+}
+
+impl Default for Studio {
+    fn default() -> Self {
+        Studio {
+            kind: Kind::Home,
+            works: Works::default(),
+            work: None,
+            new_work: None,
+            visual: visual::Visual::default(),
+            lace: lace::Lace::default(),
+            literature: literature::Literature::default(),
+            cinema: cinema::Cinema::default(),
+            audio: audio::Audio::default(),
+            dev: dev::Dev::default(),
+            bridge: bridge::Bridge::default(),
+            pending_asset: None,
+            works_dirty: false,
+            toast: None,
+        }
+    }
+}
+
+/// What the shared studio header asked for.
+#[derive(Default)]
+pub struct HeaderAction {
+    pub back: bool,
+    pub notes: bool,
+}
+
+/// The strip on top of every studio: the way back to techne, the name of the
+/// studio, and the two doors — the notes, and the work that receives a product.
+pub fn header(app: &crate::app::App, st: &mut Studio, ui: &mut eframe::egui::Ui, title: &str, subtitle: &str) -> HeaderAction {
+    use eframe::egui::{self, RichText};
+    let p = app.palette;
+    let mut act = HeaderAction::default();
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 54.0), egui::Sense::hover());
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink2(egui::vec2(0.0, 8.0))).layout(egui::Layout::left_to_right(egui::Align::Center)));
+    let ui = &mut child;
+    if crate::kit::quiet(ui, Some(crate::icons::CHEVRON_LEFT), "techne", p).clicked() {
+        act.back = true;
+    }
+    ui.label(RichText::new("/").size(11.0).color(p.faint));
+    ui.add_space(4.0);
+    ui.label(RichText::new(title).font(crate::kit::medium(14.5)).color(p.text));
+    if !subtitle.is_empty() {
+        ui.add_space(10.0);
+        ui.label(RichText::new(subtitle).size(11.5).color(p.faint));
+    }
+    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        let has = st.kind.craft().and_then(|c| st.asset_for(c, app.vault.as_ref()?.root.as_path())).is_some();
+        let r = crate::kit::button(ui, Some(crate::icons::SHARE_2), "enviar para obra", p);
+        if r.clicked() {
+            if !has {
+                st.toast = Some("Abra um produto deste estúdio antes de enviá-lo a uma obra.".into());
+            } else if st.works.items.is_empty() {
+                st.toast = Some("Crie uma obra no techne para juntar os estúdios.".into());
+            } else if let (Some(craft), Some(root)) = (st.kind.craft(), app.vault.as_ref().map(|v| v.root.clone())) {
+                st.pending_asset = st.asset_for(craft, &root);
+            }
+        }
+    });
+    ui.painter().hline(rect.x_range(), rect.bottom(), egui::Stroke::new(1.0_f32, p.border));
+    act
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn um_produto_de_cada_estudio_atravessa_para_a_obra() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path();
+        std::fs::create_dir_all(root.join(".obsidian")).unwrap();
+        std::fs::create_dir_all(root.join("Livros")).unwrap();
+        std::fs::write(root.join("Livros/romance.md"), "---\ntitulo: Romance\n---\n").unwrap();
+        std::fs::create_dir_all(root.join("Filmes")).unwrap();
+        std::fs::create_dir_all(root.join("Modelos")).unwrap();
+        std::fs::create_dir_all(root.join("Audio")).unwrap();
+        std::fs::write(root.join("Filmes/curta.cinema"), "{}").unwrap();
+        std::fs::write(root.join("Modelos/peca.glb"), b"glb").unwrap();
+        std::fs::write(root.join("Audio/tema.mp3"), b"mp3").unwrap();
+
+        let mut st = Studio::new(root);
+        let id = st.works.create("Obra completa", WorkKind::Film).id.clone();
+        st.literature.library.selected = Some("Livros/romance.md".into());
+        st.cinema.rel = Some("Filmes/curta.cinema".into());
+        st.visual.model_rel = Some("Modelos/peca.glb".into());
+        st.audio.selected = Some("Audio/tema.mp3".into());
+        st.dev.folder = Some(root.join("Livros"));
+
+        for craft in Craft::ALL {
+            assert!(st.send(root, &id, craft), "{} deveria entregar um produto", craft.label());
+        }
+        let w = st.works.find(&id).unwrap();
+        assert_eq!(w.assets.len(), 5, "{:?}", w.assets);
+        assert_eq!(w.count(Craft::Literature), 1);
+        assert_eq!(w.count(Craft::Visual), 1);
+        assert_eq!(w.count(Craft::Cinema), 1);
+        assert_eq!(w.count(Craft::Audio), 1);
+        assert_eq!(w.count(Craft::Dev), 1);
+        assert!(w.missing().is_empty(), "{:?}", w.missing());
+
+        // the registry round-trips through the vault
+        st.works.save(root).unwrap();
+        let back = Works::load(root);
+        assert_eq!(back.find(&id).unwrap().assets.len(), 5);
+    }
+
+    #[test]
+    fn a_renda_entrega_o_obj_quando_esta_salva() {
+        let mut st = Studio::default();
+        st.visual.tab = visual::Tab::Lace;
+        st.lace.rel = Some("Modelos/Renda/chantilly.obj".into());
+        let a = st.asset_for(Craft::Visual, Path::new("/tmp")).unwrap();
+        assert_eq!(a.path, "Modelos/Renda/chantilly.obj");
+        assert_eq!(a.role, "renda 3D");
+    }
+
+    #[test]
+    fn o_visual_entrega_o_modelo_3d_quando_ele_existe() {
+        let st = Studio::default();
+        let mut st = st;
+        st.visual.path = Some("Storyboards/x.storyboard".into());
+        st.visual.model_rel = Some("Modelos/x.glb".into());
+        st.visual.tab = visual::Tab::Model;
+        let a = st.asset_for(Craft::Visual, Path::new("/tmp")).unwrap();
+        assert_eq!(a.path, "Modelos/x.glb");
+        assert_eq!(a.role, "modelo 3D");
+    }
+}

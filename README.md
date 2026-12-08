@@ -1,0 +1,113 @@
+# techne
+
+<p align="center"><img src="brand/lockup.svg" width="460" alt="techne"></p>
+
+**a casa dos cinco estúdios.**
+
+O ateliet é o lugar onde as coisas são pensadas. O techne é onde elas são feitas: cinco estúdios num app só, e as obras que juntam o que cada um produz.
+
+| estúdio | o ofício | o que já funciona |
+| --- | --- | --- |
+| **literature** | livros, fanfics, roteiros, quadrinhos | estante do Scriptorium, manuscrito em capítulos, personagens, enredo, mundo, mapas, capa, diagramação, PDF, trilha |
+| **visual** | desenhos, mangá, storyboard, design, 3D, têxtil | biblioteca de imagens, editor de storyboard e animática, quadro Excalidraw, retícula e bordas rasgadas (galeria de filtros de impressão), modelagem 3D com o Forma + LLM (`.forma` → `.glb`), malha manual inspirada no edit mode do Blender (extrudar, inset, subdividir, OBJ), **renda procedural 3D** (Chantilly, guipure, Alençon, Cluny, crochê, eyelet e point d'esprit sobre pano com dobras; SVG/OBJ/PNG/JSON) |
+| **cinema** | edição de vídeo, montagem, motion design | compositor de camadas com texto, sólido, forma, imagem e vídeo; transform, opacidade, keyframes, blend e efeitos (blur, glow, sombra, rim light, retícula e bordas rasgadas); importa `.ecproj` do EffectCraft; prévia e MP4 pelo ffmpeg |
+| **audio** | trilha, edição, gravação, dublagem, beatmaking | biblioteca de áudio, forma de onda com seleção arrastável, corte com fades e ganho, gravação pelo microfone, sequenciador de 4 trilhas × 16 passos |
+| **dev** | programação, engenharia elétrica, jogos, PCB, simulações | esquema com componentes, fios e netlist; placa com pegadas, pads, trilhas, vias, ratsnest e DRC; exportação KiCad, Gerber e SVG; projeto com execução de comandos; simulador DC |
+
+## baixar da internet
+
+O cinema (e o audio) têm **baixar da internet**: YouTube, Instagram, X/Twitter,
+TikTok, Vimeo e qualquer site que o `yt-dlp` entenda. O arquivo entra em
+`Filmes/Baixados` ou `Áudio/Baixados`, com vídeo em MP4 ou áudio em MP3. O
+histórico fica em `.obsidian/techne/downloads.json`. O techne não baixa por
+conta própria: ele usa o `yt-dlp` instalado (`brew install yt-dlp`), que é
+atualizado separadamente.
+
+## a obra
+
+Uma **obra** é o produto final: um livro, um filme, um quadrinho, um álbum, um jogo, uma placa. Ela tem um pipeline — os estúdios que participam e o que cada um entrega — e guarda um produto de cada estúdio. Um storyboard vira animática e entra no cinema; a trilha do audio vira a música do filme; a capa do visual veste o livro; o código e a placa do dev fecham o jogo ou o hardware.
+
+Cada estúdio tem **enviar para obra**. A obra mostra o que falta, deixa abrir o estúdio de cada etapa, e **coletar obra** copia todos os produtos para `Obras/<título>/`, com um `manifest.json` e uma nota `obra.md` que abre no cofre. O cofre continua sendo a fonte da verdade: produto é arquivo, e a obra é uma pasta que sai do app.
+
+## o que veio do ateliet
+
+O **modo imagem**, o **modo storyboard** e o **modo de escrita de livro** (Scriptorium) foram trazidos para dentro dos estúdios. A biblioteca de imagens é a mesma, o editor de storyboard é o mesmo e a estante de livros é a mesma. O techne não tem um app de notas: as notas ficam no ateliet. Os dois apps usam o mesmo cofre e podem ficar abertos ao mesmo tempo; o botão **ateliet** abre o outro app no cofre ou na nota. O watcher de cada um vê o que o outro grava.
+
+## abrir
+
+```sh
+cargo run -p techne              # o hub dos estúdios
+cargo run -p techne -- --studio=cinema
+```
+
+O techne e o ateliet trabalham no mesmo cofre, mas com arquivos diferentes:
+as notas `.md` são do ateliet, os formatos `.t*`, `.storyboard`, `.ecproj`,
+`.forma` e os produtos dos estúdios são do techne, e imagens/áudio/vídeo são
+mídia compartilhada. A regra completa está em [docs/FORMATOS.md](docs/FORMATOS.md).
+
+O techne abre no hub, só com os cinco estúdios. `--studio=literature|visual|cinema|audio|dev` abre um estúdio. As notas ficam no ateliet; os dois apps compartilham o mesmo cofre e podem rodar ao mesmo tempo (o botão **ateliet** do hub e o **abrir no ateliet** do literature abrem o outro app).
+
+A interface segue a estrutura dos programas de referência — o compositor do EffectCraft no cinema, o fluxo esquema → placa do KiCad no dev, o edit mode do Blender na malha — mas com o cromo do ateliet: menus de texto, rails mudos, versalete e fios de cabelo. O módulo comum é `src/studios/chrome.rs`.
+
+A arquitetura e os testes de cada estúdio estão em [docs/ESTUDOS.md](docs/ESTUDOS.md); os formatos nativos e a tabela de importação/exportação estão em [docs/FORMATOS.md](docs/FORMATOS.md). A pesquisa sobre renda e o manual da ferramenta estão em [docs/RENDA.md](docs/RENDA.md).
+
+## a marca
+
+O símbolo é o painel redondo do ateliet, fechado em tinta e cortado por duas medianizes a 13°. No ateliê esse painel ainda estava em azul não-fotográfico — a parte do desenho que não foi passada a limpo. Aqui ele está inteiro, e o azul ficou no miolo: o eixo em volta do qual a peça gira.
+
+![o símbolo](brand/plate-mark.svg)
+
+## o logotipo
+
+A palavra é Newsreader Italic, a mesma do ateliet, em corpo de display. O disco assenta na linha de base e tem 1,08 da altura das maiúsculas; o espaço até a letra é 0,36 do diâmetro. O logotipo sai em contornos, então nenhuma fonte vai junto.
+
+![o logotipo](brand/plate-lockup.svg)
+
+![o logotipo em fundo escuro](brand/plate-lockup-dark.svg)
+
+## a paleta
+
+Três cores, e a guia. O azul aparece uma vez por peça, sempre no miolo; a guia só em fio de 1 px.
+
+![a paleta](brand/plate-palette.svg)
+
+| cor | valor | uso |
+| --- | --- | --- |
+| papel | `#F4F2EC` | fundo |
+| nanquim | `#18181C` | a peça e a palavra |
+| azul não-fotográfico | `#9BD3EA` | o miolo, uma vez por peça |
+| guia | `#86C6E3` | fios de 1 px e medidas |
+
+## o ícone
+
+Abaixo de 32 px de diâmetro, o `icon-small` entra no lugar do `icon`: a peça cresce e as medianizes engrossam para o desenho sobreviver ao tamanho.
+
+![os ícones](brand/plate-icons.svg)
+
+## a construção
+
+![a folha de construção](brand/spec.svg)
+
+## arquivos
+
+| arquivo | uso |
+| --- | --- |
+| `brand/mark.svg` | o símbolo sozinho, sobre fundos claros |
+| `brand/mark-mono.svg` | uma cor (`currentColor`), para carimbo e favicon |
+| `brand/wordmark.svg` | o logotipo em display (opsz 72) |
+| `brand/wordmark-text.svg` | o logotipo em corpo de texto (opsz 16), abaixo de 24 px |
+| `brand/lockup.svg` · `brand/lockup-dark.svg` | símbolo + palavra |
+| `brand/icon.svg` · `brand/icon-small.svg` | ícone do app, 128 px para cima e 16 a 64 px |
+| `brand/spec.svg` | a folha de construção |
+| `brand/plate-*.svg` | as pranchas deste README |
+| `brand/build.py` | a geometria; escreve todos os SVG |
+| `index.html` | a identidade em uma página |
+
+## gerar
+
+```sh
+pip install fonttools uharfbuzz skia-pathops
+python3 brand/build.py
+```
+
+O disco, as medianizes, o miolo e o logotipo saem todos da geometria em `build.py`; nada foi traçado à mão. Newsreader é da Production Type, SIL OFL 1.1. As fontes são baixadas para `~/.cache/techne-brand` e não entram no repositório.
