@@ -337,15 +337,15 @@ def corner_ticks(w, h, color=GUIDE, inset=48, length=24):
 
 
 def plate_mark():
-    W = H = 1200
-    mx, my = 600, 548
-    out = [corner_ticks(W, H)]
-    x0, y0, x1, y1 = BOX
-    out.append(f'<rect x="{mx - 280}" y="{my - 280}" width="560" height="560" fill="none" '
+    W = H = 1000
+    mx, my = 500, 472
+    size = 640
+    out = [corner_ticks(W, H, inset=40, length=20)]
+    out.append(f'<rect x="{mx - size / 2}" y="{my - size / 2}" width="{size}" height="{size}" fill="none" '
                f'stroke="{GUIDE}" stroke-width="1" stroke-dasharray="3 6"/>')
-    out.append(embed(mark_svg(), mx, my, 560))
-    out.append(label("símbolo", 96, 1092, 14, "#6B6B70", 90))
-    out.append(label("ø 560 · medianiz 44 · eixo 44 · 13°", 1104, 1092, 14, "#6B6B70", 20, anchor="end"))
+    out.append(embed(mark_svg(), mx, my, size))
+    out.append(label("símbolo", 72, 928, 14, "#6B6B70", 90))
+    out.append(label("ø 560 · medianiz 44 · eixo 44 · 13°", 928, 928, 14, "#6B6B70", 20, anchor="end"))
     return plate(W, H, PAPER, "".join(out))
 
 
