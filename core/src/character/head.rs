@@ -60,6 +60,8 @@ pub struct HeadSpec {
     pub depth: f32,
     /// Height of the eye line, from the chin (0) to the crown (1).
     pub eye_line: f32,
+    /// Horizontal distance from the centre to an eye centre, in head heights.
+    pub eye_distance: f32,
     /// Bottom of the nose.
     pub nose_base: f32,
     /// Centre of the mouth.
@@ -101,6 +103,7 @@ impl Default for HeadSpec {
             width: 0.74,
             depth: 0.92,
             eye_line: 0.50,
+            eye_distance: 0.175,
             nose_base: 0.335,
             mouth_line: 0.225,
             brow_line: 0.585,
@@ -130,6 +133,7 @@ impl HeadSpec {
         self.width = self.width.clamp(0.45, 1.05);
         self.depth = self.depth.clamp(0.55, 1.30);
         self.eye_line = self.eye_line.clamp(0.35, 0.65);
+        self.eye_distance = self.eye_distance.clamp(0.10, 0.26);
         self.nose_base = self.nose_base.clamp(0.18, self.eye_line - 0.04);
         self.mouth_line = self.mouth_line.clamp(0.08, self.nose_base - 0.03);
         self.brow_line = self.brow_line.clamp(self.eye_line + 0.02, 0.78);
@@ -327,7 +331,7 @@ pub fn head(spec: &HeadSpec) -> BMesh {
         };
 
         // Eye sockets: push in around the eye centres, and add a brow shelf.
-        let ex = 0.175 * s.height;
+        let ex = s.eye_distance * s.height;
         let ez = z0 + s.eye_line * h;
         let eye = bump(x, ex, 0.070 * h) + bump(x, -ex, 0.070 * h);
         let eye_z = bump(z - ez, 0.0, 0.045 * h);

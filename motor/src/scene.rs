@@ -22,11 +22,11 @@ impl Scene {
         Look::default()
     }
 
-    pub fn camera(&self, t: f32) -> Camera {
+    pub fn camera(&self, t: f32, ground: f32) -> Camera {
         let a = self.orbit0 + t * self.orbit_speed;
-        let target = v3(0.0, 0.95, 0.0);
+        let target = v3(0.0, ground + 0.95, 0.0);
         Camera {
-            eye: v3(a.sin() * self.dist, self.height, a.cos() * self.dist),
+            eye: v3(a.sin() * self.dist, ground + self.height, a.cos() * self.dist),
             target,
             fovy: 42.0,
         }
@@ -131,6 +131,28 @@ impl Engine {
                     self.anim_t = 0.0;
                 }
             }
+        }
+    }
+
+    /// Time and animation only — the GPU path runs the fluid itself, and the
+    /// CPU simulation here was pure waste (and made the preview look slow).
+    pub fn tick_anim(&mut self, dt: f32) {
+        self.time += dt;
+        self.anim_t += dt * self.anim_rate;
+        if let Some(a) = &self.anim {
+            if a.duration > 0.01 {
+                self.anim_t %= a.duration;
+            }
+        }
+    }
+
+    /// Ground speed a clip covers, in metres per second (no foot sliding).
+    pub fn clip_speed(&self, name: &str) -> f32 {
+        let h = self.char_height / 1.32;
+        match name {
+            "walk" => 1.39 * h,
+            "run" => 3.47 * h,
+            _ => 0.0,
         }
     }
 
@@ -251,7 +273,7 @@ impl Engine {
     ) -> (Vec<[f32; 3]>, Vec<f32>) {
         let cam = match &self.cam_override {
             Some(c) => Camera { eye: c.eye, target: c.target, fovy: c.fovy },
-            None => self.scenes[self.scene].camera(self.time),
+            None => self.scenes[self.scene].camera(self.time, self.char_pos.y),
         };
         let far = 48.0f32;
         let mut color = vec![[0.0f32; 3]; w2 * h2];
@@ -292,7 +314,7 @@ impl Engine {
         let look = &look_buf;
         let cam = match &self.cam_override {
             Some(c) => Camera { eye: c.eye, target: c.target, fovy: c.fovy },
-            None => scene.camera(self.time),
+            None => scene.camera(self.time, self.char_pos.y),
         };
         let time = self.time;
         let far = 48.0f32;
@@ -339,9 +361,9 @@ impl Engine {
                             let sun = vis * phase;
                             let amb = 0.12 + 0.10 * (1.0 - (pp.y / look.fog_height.max(0.1)).clamp(0.0, 1.0));
                             let lit = [
-                                look.sun_color[0] * sun * 1.55 + amb * 0.62,
-                                look.sun_color[1] * sun * 1.52 + amb * 0.72,
-                                look.sun_color[2] * sun * 1.46 + amb * 0.95,
+                                look.sun_color[0] * sun * 2.1 + amb * 0.55,
+                                look.sun_color[1] * sun * 2.05 + amb * 0.62,
+                                look.sun_color[2] * sun * 1.95 + amb * 0.88,
                             ];
                             let a = trans * dens * ds;
                             lum += v3(lit[0], lit[1], lit[2]) * a;
@@ -413,7 +435,7 @@ impl Engine {
         let look = self.scenes[self.scene].look.clone();
         let cam = match &self.cam_override {
             Some(c) => Camera { eye: c.eye, target: c.target, fovy: c.fovy },
-            None => self.scenes[self.scene].camera(self.time),
+            None => self.scenes[self.scene].camera(self.time, self.char_pos.y),
         };
         let xform = match &self.glb {
             Some(g) => model_matrix(g, self.char_pos, self.char_yaw, self.char_height),
@@ -483,11 +505,8 @@ fn floor_color(
     time: f32,
     hf: &Heights,
 ) -> V3 {
-    // normal from the cached heightfield
-    let e = 0.35;
-    let hx = terrain_h(look, p.x + e, p.z) - terrain_h(look, p.x - e, p.z);
-    let hz = terrain_h(look, p.x, p.z + e) - terrain_h(look, p.x, p.z - e);
-    let n = v3(-hx, 2.0 * e, -hz).norm();
+    // flat facet normal: the low-poly quad she is standing on
+    let n = facet_normal(look, p.x, p.z);
     // marble checkerboard
     let cx = ((p.x * 0.5 + 1000.0).floor() as i64) & 1;
     let cz = ((p.z * 0.5 + 1000.0).floor() as i64) & 1;
@@ -540,7 +559,7 @@ pub fn default_scenes() -> Vec<Scene> {
             },
             orbit0: -0.9,
             orbit_speed: 0.075,
-            dist: 4.3,
+            dist: 7.0,
             height: 2.25,
             seconds: 12.0,
         },
@@ -555,7 +574,7 @@ pub fn default_scenes() -> Vec<Scene> {
             },
             orbit0: 0.9,
             orbit_speed: -0.045,
-            dist: 4.6,
+            dist: 7.4,
             height: 2.4,
             seconds: 0.0,
         },
@@ -570,7 +589,7 @@ pub fn default_scenes() -> Vec<Scene> {
             },
             orbit0: 2.2,
             orbit_speed: 0.06,
-            dist: 4.15,
+            dist: 6.8,
             height: 2.2,
             seconds: 0.0,
         },

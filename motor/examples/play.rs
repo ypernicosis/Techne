@@ -22,6 +22,7 @@ struct Player {
     speed: f32,
     grounded: bool,
     clip: &'static str,
+    jump_in: f32,
 }
 
 fn main() {
@@ -66,16 +67,17 @@ fn main() {
     let compose = Compose { split: false, labels: false, exposure: 1.0 };
 
     let mut player = Player {
-        pos: v3(0.0, engine.ground(0.0, 0.0), 0.0),
+        pos: v3(5.5, engine.ground(5.5, 4.5), 4.5),
         yaw: 0.6,
         vy: 0.0,
         speed: 0.0,
         grounded: true,
         clip: "idle",
+        jump_in: -1.0,
     };
     let mut cam_yaw: f32 = 0.6;
-    let mut cam_dist: f32 = 2.9;
-    let mut cam_pitch: f32 = 0.30;
+    let mut cam_dist: f32 = 8.0;
+    let mut cam_pitch: f32 = 0.22;
     let mut last_mouse: Option<(f32, f32)> = None;
     let mut upscale = Upscaler::new(render_w, render_h, WIN_W, WIN_H);
     let mut gpu = motor::gpu::Gpu::new(WIN_W, WIN_H);
@@ -94,6 +96,11 @@ fn main() {
         .and_then(|v| v.parse().ok())
         .unwrap_or(usize::MAX);
     let mut frame_no = 0usize;
+    let demo = args.iter().any(|a| a == "--demo");
+    let dump = args.iter().any(|a| a == "--dump");
+    if dump {
+        std::fs::create_dir_all("/tmp/demo").ok();
+    }
     let mut acc_ms = 0.0f64;
     let shot: Option<PathBuf> = args
         .iter()
@@ -120,7 +127,7 @@ fn main() {
             }
         }
         if let Some((_, wheel)) = window.get_scroll_wheel() {
-            cam_dist = (cam_dist - wheel * 0.5).clamp(1.8, 8.0);
+            cam_dist = (cam_dist - wheel * 0.5).clamp(2.2, 12.0);
         }
         if window.is_key_down(Key::Q) {
             cam_yaw -= dt * 1.6;
@@ -128,8 +135,19 @@ fn main() {
         if window.is_key_down(Key::E) {
             cam_yaw += dt * 1.6;
         }
+        // a câmera assenta atrás dela quando ela anda (o mouse ainda manda)
+        if player.speed > 0.2 && last_mouse.is_none() {
+            let mut d = player.yaw - cam_yaw;
+            while d > std::f32::consts::PI {
+                d -= std::f32::consts::TAU;
+            }
+            while d < -std::f32::consts::PI {
+                d += std::f32::consts::TAU;
+            }
+            cam_yaw += d * (dt * 2.2).min(1.0);
+        }
         if window.is_key_down(Key::R) {
-            player.pos = v3(0.0, engine.ground(0.0, 0.0), 0.0);
+            player.pos = v3(5.5, engine.ground(5.5, 4.5), 4.5);
             player.vy = 0.0;
             player.yaw = 0.6;
         }
@@ -150,14 +168,35 @@ fn main() {
             ix += 1.0;
         }
         let running = window.is_key_down(Key::LeftShift) || window.is_key_down(Key::RightShift);
+        // `--demo`: um roteiro de teste (parado, anda, vira, corre, pula)
+        let (mut ix, mut iz, mut running, mut jump_now) = (ix, iz, running, window.is_key_down(Key::Space));
+        if demo {
+            let t = frame_no as f32 / 60.0;
+            ix = 0.0;
+            iz = 0.0;
+            running = false;
+            jump_now = false;
+            if (1.0..3.0).contains(&t) {
+                iz = 1.0;
+            } else if (3.0..4.5).contains(&t) {
+                iz = 1.0;
+                ix = 0.6;
+            } else if (4.5..6.5).contains(&t) {
+                iz = 1.0;
+                running = true;
+            } else if (6.5..6.7).contains(&t) {
+                jump_now = true;
+            }
+        }
+        let _ = &mut ix;
         let want = v3(ix, 0.0, iz);
         let mag = (want.x * want.x + want.z * want.z).sqrt();
         let target_speed = if mag < 0.01 {
             0.0
         } else if running {
-            3.1
+            engine.clip_speed("run")
         } else {
-            1.15
+            engine.clip_speed("walk")
         };
         // direção relativa à câmera
         let (sy, cy) = cam_yaw.sin_cos();
@@ -184,14 +223,25 @@ fn main() {
         let step = dir * (player.speed * dt);
         let nx = player.pos.x + step.x;
         let nz = player.pos.z + step.z;
-        let limit = 11.0;
+        // sem parede invisivel: o terreno existe em todo lugar, so limita
+        // o mundo muito longe (mapa bugado era o clamp de 11 m)
+        let limit = 60.0;
         player.pos.x = nx.clamp(-limit, limit);
         player.pos.z = nz.clamp(-limit, limit);
 
         // pulo
-        if player.grounded && window.is_key_down(Key::Space) {
-            player.vy = 4.6;
-            player.grounded = false;
+        // a antecipação do clipe roda antes do impulso: o agachar é o "game feel"
+        if player.grounded && jump_now && player.jump_in < 0.0 {
+            player.jump_in = 0.21;
+            engine.set_anim("jump");
+            player.clip = "jump";
+        }
+        if player.jump_in >= 0.0 {
+            player.jump_in -= dt;
+            if player.jump_in < 0.0 {
+                player.vy = 3.88;
+                player.grounded = false;
+            }
         }
         player.vy -= 13.5 * dt;
         let ground = engine.ground(player.pos.x, player.pos.z);
@@ -205,7 +255,7 @@ fn main() {
         }
 
         // ---- clipe ----------------------------------------------------------
-        let clip = if !player.grounded {
+        let clip = if !player.grounded || player.jump_in >= 0.0 {
             "jump"
         } else if player.speed > 2.0 {
             "run"
@@ -218,10 +268,9 @@ fn main() {
             player.clip = clip;
             engine.set_anim(clip);
         }
-        engine.anim_rate = if clip == "walk" {
-            (player.speed / 1.15).clamp(0.55, 1.5)
-        } else if clip == "run" {
-            (player.speed / 3.1).clamp(0.7, 1.4)
+        let foot = engine.clip_speed(clip);
+        engine.anim_rate = if foot > 0.01 {
+            (player.speed / foot).clamp(0.35, 1.8)
         } else {
             1.0
         };
@@ -243,11 +292,17 @@ fn main() {
 
         // ---- simula e desenha ----------------------------------------------
         let dt = dt.min(1.0 / 20.0);
-        engine.update(dt);
+        if gpu.is_some() {
+            engine.tick_anim(dt);
+        } else {
+            engine.update(dt);
+        }
         let t0 = std::time::Instant::now();
         let buf = if let Some(g) = gpu.as_mut() {
             // fluid + volume live on the GPU; the character is rasterised here
-            let look = &engine.scenes[engine.scene].look;
+            let mut gl = engine.scenes[engine.scene].look.clone();
+            gl.fog_height = 1.5;
+            let look = &gl;
             // o emissor segue o corpo dela, então a fumaça se mexe quando ela anda
             let look0 = &engine.scenes[engine.scene].look;
             let span = look0.span.max(1.0);
@@ -258,7 +313,11 @@ fn main() {
                 0.05,
             ];
             g.step_fluid(1.0 / 60.0, src);
-            g.build_volume(look, engine.time, frame_no as u32);
+            // volume em quadro alternado: a névoa deriva devagar (0,14 m/s) e
+            // reconstruir 256×80×256 todo quadro custa ~12 ms
+            if frame_no % 2 == 0 {
+                g.build_volume(look, engine.time, frame_no as u32, player.pos);
+            }
             let xform = motor::render::model_matrix(
                 engine.glb.as_ref().unwrap(),
                 player.pos,
@@ -266,25 +325,24 @@ fn main() {
                 engine.char_height,
             );
             let cam = Camera { eye, target: focus, fovy: 46.0 };
-            let cb = motor::render::rasterize(
+            let _ = &xform;
+            let model = motor::render::model_matrix(
+                engine.glb.as_ref().unwrap(),
+                player.pos,
+                player.yaw,
+                engine.char_height,
+            );
+            g.draw_char(
                 engine.glb.as_ref().unwrap(),
                 engine.anim.as_ref(),
                 engine.anim_t,
-                &xform,
+                &model,
+                eye,
                 &cam,
-                WIN_W,
-                WIN_H,
-                look,
+                look.sun,
+                false,
             );
-            let mut col = vec![0u8; WIN_W * WIN_H * 4];
-            for i in 0..WIN_W * WIN_H {
-                let c = cb.col[i];
-                col[i * 4] = (c[0].clamp(0.0, 1.0) * 255.0) as u8;
-                col[i * 4 + 1] = (c[1].clamp(0.0, 1.0) * 255.0) as u8;
-                col[i * 4 + 2] = (c[2].clamp(0.0, 1.0) * 255.0) as u8;
-                col[i * 4 + 3] = 255;
-            }
-            g.frame(&col, &cb.t, eye, focus, look, player.pos, 1.0, &motor::M4::identity())
+            g.frame(eye, focus, look, player.pos, 1.0)
         } else {
             let frame = engine.frame(render_w, render_h, &compose);
             upscale.run(&frame.rgba, render_w, render_h)
@@ -305,9 +363,28 @@ fn main() {
                 break;
             }
         }
+        if dump && frame_no % 5 == 0 {
+            let mut rgba = Vec::with_capacity(WIN_W * WIN_H * 4);
+            for p in &buf {
+                rgba.push(((p >> 16) & 255) as u8);
+                rgba.push(((p >> 8) & 255) as u8);
+                rgba.push((p & 255) as u8);
+                rgba.push(255);
+            }
+            if let Some(img) = image::RgbaImage::from_raw(WIN_W as u32, WIN_H as u32, rgba) {
+                img.save(format!("/tmp/demo/{:03}.png", frame_no / 5)).ok();
+            }
+        }
         let render_ms = t0.elapsed().as_millis();
         acc_ms += t0.elapsed().as_secs_f64() * 1000.0;
 
+        if std::env::var("MOTOR_DEBUG").is_ok() && frame_no % 15 == 0 {
+            eprintln!(
+                "f{:3} pos=({:+.2},{:+.2},{:+.2}) eye=({:+.2},{:+.2},{:+.2}) d={:.2} clip={} t={:.2} grounded={} speed={:.2}",
+                frame_no, player.pos.x, player.pos.y, player.pos.z, eye.x, eye.y, eye.z,
+                (eye - player.pos).len(), clip, engine.anim_t, player.grounded, player.speed
+            );
+        }
         window.set_title(&format!(
             "Lady of Steel — preview jogável · {} · {:.0} km/h · {:.0} ms/quadro",
             clip,

@@ -22,6 +22,7 @@ fn main() {
     let split = a.get(7).map(|s| s != "0").unwrap_or(true);
 
     let mut engine = Engine::new(load_glb(&model));
+    engine.char_height = 1.32;
     engine.set_scene(scene);
     let steps = (secs * 60.0) as usize;
     for _ in 0..steps {

@@ -35,7 +35,7 @@ impl Default for Volume {
 
 impl Volume {
     pub fn new() -> Volume {
-        let (nx, ny, nz) = (96usize, 32usize, 96usize);
+        let (nx, ny, nz) = (160usize, 48usize, 160usize);
         let min = v3(-15.0, -1.0, -15.0);
         let max = v3(15.0, 9.0, 15.0);
         Volume {
@@ -190,7 +190,7 @@ impl Volume {
                     let o = (k as f32 + 0.5) * 0.55;
                     occ += sample(p + sun * o);
                 }
-                let mut v = (-occ * 0.85).exp();
+                let mut v = (-occ * 1.5).exp();
                 if let Some(s) = shadow {
                     v *= s.visible(p);
                 }
@@ -204,7 +204,7 @@ impl Volume {
 /// is set by the stable-fluids field.
 pub fn density_at(look: &Look, fluid: &Fluid, p: V3, time: f32) -> f32 {
     let drift = v3(time * 0.35, time * 0.06, time * 0.18);
-    let q = v3(p.x * 0.52, p.y * 0.62, p.z * 0.52) + drift;
+    let q = v3(p.x * 0.30, p.y * 0.46, p.z * 0.30) + drift;
     let warp = fbm3(q * 0.55 + v3(3.1, 7.7, 1.3));
     let n = fbm3(q + v3(warp * 0.9, warp * 0.4, warp * 0.9));
 
@@ -220,13 +220,19 @@ pub fn density_at(look: &Look, fluid: &Fluid, p: V3, time: f32) -> f32 {
 
     let ground = terrain_h(look, p.x, p.z);
     let h = (p.y - ground).max(0.0) / look.fog_height.max(0.05);
-    if h > 1.15 {
+    if h > 1.0 {
         return 0.0;
     }
-    let t = ((1.0 - h) / 0.62).clamp(0.0, 1.0);
-    let vert = t * t * (3.0 - 2.0 * t);
+    let lift = ((h - 0.01) / 0.41).clamp(0.0, 1.0);
+    let fade = 1.0 - ((h - 0.86) / 0.14).clamp(0.0, 1.0);
+    let lift = lift * lift * (3.0 - 2.0 * lift);
+    let fade = fade * fade * (3.0 - 2.0 * fade);
+    let vert = lift * fade;
 
-    let iso = field * 0.72 + n * 1.05 - (0.54 + h * 0.72);
+    let iso = field * 0.80 + n * 1.15 - (0.50 + h * 0.86);
     let d = (iso * 3.1).clamp(0.0, 1.0);
-    d * vert * 1.25
+    let r = (p.x * p.x + p.z * p.z).sqrt();
+    let t2 = ((13.0 - r) / 10.0).clamp(0.0, 1.0);
+    let local = t2 * t2 * (3.0 - 2.0 * t2);
+    d * vert * local * 0.85 * look.density
 }

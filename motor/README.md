@@ -85,10 +85,28 @@ você escolher.
 | compute `volume` | densidade (fbm 3D + campo de fluidos + perfil) e visibilidade do sol assada em duas texturas 3D RGBA8 |
 | fragment `comp` | traço do terreno, sombreamento do chão, raymarch do volume, tonemap ACES e vinheta |
 
-O personagem ainda é rasterizado na CPU e sobe como duas texturas (cor e
-distância) — é o que falta para ser "tudo na GPU". Medido a 1280×720: **~17 ms
-por quadro (57 fps)** numa máquina com load 20–35; o filme continua no caminho
-CPU, que é o que exporta PPM/MP4.
+O personagem também está na GPU: vertex shader com skinning (4 ossos por
+vértice), duas saídas (cor e **distância**), e um passe de profundidade do sol
+para a sombra cair na fumaça.
+
+Medido a **1280×720: 9,8 ms por quadro (102 fps)**. O filme continua no caminho
+CPU, que é o que exporta PPM/MP4 sem depender de GPU.
+
+## A gameplay
+
+O `play` tem um roteiro de teste (`--demo --dump`) que anda, vira, corre e pula
+sozinho e grava quadros — foi assim que achei os erros:
+
+- **o tempo ficava parado no mundo**: a caixa do volume e o raio do banco eram
+  fixos na origem, então bastava andar para sair da névoa. Agora a caixa e o
+  banco seguem o personagem.
+- **a câmera não virava com ela**: ficava presa no ângulo do mundo e ela saía
+  andando de lado no quadro. Agora assenta atrás do rumo dela (o mouse manda).
+- **pé deslizando**: a velocidade do clipe era um chute. Agora vem do passo real
+  de cada clipe (1,39 m/s no walk, 3,47 no run).
+- **pulo sem antecipação**: o impulso vinha antes do agachar. Agora o clipe roda
+  0,21 s de antecipação e só então a física empurra.
+- **o fluido rodava duas vezes** (CPU e GPU). No caminho GPU só a animação anda.
 
 ## O volume
 

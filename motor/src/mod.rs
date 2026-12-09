@@ -140,7 +140,7 @@ impl Engine {
         let vol = std::mem::take(&mut self.vol);
         let cam = match &self.cam_override {
             Some(c) => render::Camera { eye: c.eye, target: c.target, fovy: c.fovy },
-            None => self.scenes[self.scene].camera(self.time),
+            None => self.scenes[self.scene].camera(self.time, self.char_pos.y),
         };
         let look_panel = {
             let mut l = self.scenes[self.scene].look.clone();

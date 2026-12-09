@@ -1,121 +1,62 @@
 //! WGSL da engine em GPU: fluidos, volume, personagem e composição.
 
-pub const FLUID: &str = r#"struct P { dt: f32, w: u32, h: u32, visc: f32, stir: f32, time: f32, parity: u32, pad1: f32 };
-@group(0) @binding(0) var<uniform> p: P;
-@group(0) @binding(1) var<storage, read_write> u_in: array<f32>;
-@group(0) @binding(2) var<storage, read_write> v_in: array<f32>;
-@group(0) @binding(3) var<storage, read_write> d_in: array<f32>;
-@group(0) @binding(4) var<storage, read_write> u_out: array<f32>;
-@group(0) @binding(5) var<storage, read_write> v_out: array<f32>;
-@group(0) @binding(6) var<storage, read_write> d_out: array<f32>;
-@group(0) @binding(7) var<storage, read_write> aux: array<f32>;
-@group(0) @binding(8) var<storage, read_write> pres_in: array<f32>;
-@group(0) @binding(9) var<storage, read_write> pres_out: array<f32>;
-@group(0) @binding(10) var<uniform> src: vec4<f32>;
+// (o terreno por facetas está embutido em cada shader: o WGSL não tem include)
+const _UNUSED_TERRAIN: &str = r#"
+const CELL: f32 = 3.2;
 
-fn idx(x: i32, y: i32) -> u32 {
-  let w = i32(p.w);
-  let h = i32(p.h);
-  return u32(clamp(y, 0, h - 1) * w + clamp(x, 0, w - 1));
+fn cell_hash(ix: i32, iz: i32) -> f32 {
+  var h = (u32(ix) * 374761393u) ^ (u32(iz) * 668265263u);
+  h = (h ^ (h >> 13u)) * 1274126177u;
+  return f32((h ^ (h >> 16u)) & 0x00ffffffu) / 16777215.0;
 }
 
-@compute @workgroup_size(8, 8, 1)
-fn advect_vel(@builtin(global_invocation_id) g: vec3<u32>) {
-  if (g.x >= p.w || g.y >= p.h) { return; }
-  let i = g.y * p.w + g.x;
-  let dt = p.dt * f32(max(p.w, p.h));
-  let x = f32(g.x) - dt * u_in[i];
-  let y = f32(g.y) - dt * v_in[i];
-  let i0 = i32(floor(x));
-  let j0 = i32(floor(y));
-  let s1 = x - f32(i0);
-  let s0 = 1.0 - s1;
-  let t1 = y - f32(j0);
-  let t0 = 1.0 - t1;
-  let a = idx(i0, j0);
-  let b = idx(i0 + 1, j0);
-  let c = idx(i0, j0 + 1);
-  let e = idx(i0 + 1, j0 + 1);
-  u_out[i] = s0 * (t0 * u_in[a] + t1 * u_in[c]) + s1 * (t0 * u_in[b] + t1 * u_in[e]);
-  v_out[i] = s0 * (t0 * v_in[a] + t1 * v_in[c]) + s1 * (t0 * v_in[b] + t1 * v_in[e]);
+fn cell_h(ix: i32, iz: i32) -> f32 {
+  let x = f32(ix) * CELL;
+  let z = f32(iz) * CELL;
+  let a = sin(x * 0.21) * 1.6 + cos(z * 0.17 + 1.3) * 1.4
+        + sin((x * 0.07 + z * 0.11) * 1.6) * 2.6
+        + sin(x * 0.45) * cos(z * 0.38) * 0.35;
+  // vale onde a nevoa assenta (o Ocarina poe nevoa no fundo dos vales)
+  let dx = x - 9.0;
+  let dz = z - 7.0;
+  let valley = -3.4 * exp(-(dx * dx + dz * dz) / 110.0);
+  return a * 0.60 + valley + (cell_hash(ix, iz) - 0.5) * 0.35;
 }
 
-@compute @workgroup_size(8, 8, 1)
-fn diverge(@builtin(global_invocation_id) g: vec3<u32>) {
-  if (g.x >= p.w || g.y >= p.h) { return; }
-  let i = g.y * p.w + g.x;
-  let l = idx(i32(g.x) - 1, i32(g.y));
-  let r = idx(i32(g.x) + 1, i32(g.y));
-  let b = idx(i32(g.x), i32(g.y) - 1);
-  let t = idx(i32(g.x), i32(g.y) + 1);
-  aux[i] = -0.5 * (u_out[r] - u_out[l] + v_out[t] - v_out[b]);
-  pres_in[i] = 0.0;
-  pres_out[i] = 0.0;
+fn terrain(x: f32, z: f32) -> f32 {
+  let fx = x / CELL;
+  let fz = z / CELL;
+  let i = i32(floor(fx));
+  let j = i32(floor(fz));
+  let tx = fx - f32(i);
+  let tz = fz - f32(j);
+  let h00 = cell_h(i, j);
+  let h10 = cell_h(i + 1, j);
+  let h01 = cell_h(i, j + 1);
+  let h11 = cell_h(i + 1, j + 1);
+  return mix(mix(h00, h10, tx), mix(h01, h11, tx), tz);
 }
 
-@compute @workgroup_size(8, 8, 1)
-fn jacobi(@builtin(global_invocation_id) g: vec3<u32>) {
-  if (g.x >= p.w || g.y >= p.h) { return; }
-  let i = g.y * p.w + g.x;
-  let l = idx(i32(g.x) - 1, i32(g.y));
-  let r = idx(i32(g.x) + 1, i32(g.y));
-  let b = idx(i32(g.x), i32(g.y) - 1);
-  let t = idx(i32(g.x), i32(g.y) + 1);
-  pres_out[i] = (aux[i] + pres_in[l] + pres_in[r] + pres_in[b] + pres_in[t]) * 0.25;
+fn facet_normal(x: f32, z: f32) -> vec3<f32> {
+  let i = i32(floor(x / CELL));
+  let j = i32(floor(z / CELL));
+  let h00 = cell_h(i, j);
+  let h10 = cell_h(i + 1, j);
+  let h01 = cell_h(i, j + 1);
+  let h11 = cell_h(i + 1, j + 1);
+  let dhx = (h10 + h11) * 0.5 - (h00 + h01) * 0.5;
+  let dhz = (h01 + h11) * 0.5 - (h00 + h10) * 0.5;
+  return normalize(vec3<f32>(-dhx / CELL, 1.0, -dhz / CELL));
 }
 
-@compute @workgroup_size(8, 8, 1)
-fn subtract(@builtin(global_invocation_id) g: vec3<u32>) {
-  if (g.x >= p.w || g.y >= p.h) { return; }
-  let i = g.y * p.w + g.x;
-  let l = idx(i32(g.x) - 1, i32(g.y));
-  let r = idx(i32(g.x) + 1, i32(g.y));
-  let b = idx(i32(g.x), i32(g.y) - 1);
-  let t = idx(i32(g.x), i32(g.y) + 1);
-  u_in[i] = u_out[i] - 0.5 * (pres_in[r] - pres_in[l]);
-  v_in[i] = v_out[i] - 0.5 * (pres_in[t] - pres_in[b]);
-}
-
-@compute @workgroup_size(8, 8, 1)
-fn advect_dens(@builtin(global_invocation_id) g: vec3<u32>) {
-  if (g.x >= p.w || g.y >= p.h) { return; }
-  let i = g.y * p.w + g.x;
-  let dt = p.dt * f32(max(p.w, p.h));
-  let x = f32(g.x) - dt * u_in[i];
-  let y = f32(g.y) - dt * v_in[i];
-  let i0 = i32(floor(x));
-  let j0 = i32(floor(y));
-  let s1 = x - f32(i0);
-  let s0 = 1.0 - s1;
-  let t1 = y - f32(j0);
-  let t0 = 1.0 - t1;
-  let a = idx(i0, j0);
-  let b = idx(i0 + 1, j0);
-  let c = idx(i0, j0 + 1);
-  let e = idx(i0 + 1, j0 + 1);
-  d_out[i] = s0 * (t0 * d_in[a] + t1 * d_in[c]) + s1 * (t0 * d_in[b] + t1 * d_in[e]);
-}
-
-@compute @workgroup_size(8, 8, 1)
-fn copy_dens(@builtin(global_invocation_id) g: vec3<u32>) {
-  if (g.x >= p.w || g.y >= p.h) { return; }
-  let i = g.y * p.w + g.x;
-  d_in[i] = d_out[i];
-}
-
-@compute @workgroup_size(8, 8, 1)
-fn source(@builtin(global_invocation_id) g: vec3<u32>) {
-  if (g.x >= p.w || g.y >= p.h) { return; }
-  let i = g.y * p.w + g.x;
-  let px = src.x * f32(p.w);
-  let py = src.y * f32(p.h);
-  let rr = src.z * f32(min(p.w, p.h));
-  let dx = f32(g.x) - px;
-  let dy = f32(g.y) - py;
-  let gauss = exp(-(dx * dx + dy * dy) / (rr * rr + 1e-6));
-  d_in[i] = d_in[i] + gauss * src.w;
+fn hash3(x: i32, y: i32, z: i32) -> f32 {
+  var h = (u32(x) * 374761393u) ^ (u32(y) * 668265263u) ^ (u32(z) * 2246822519u);
+  h = (h ^ (h >> 13u)) * 1274126177u;
+  return f32((h ^ (h >> 16u)) & 0x00ffffffu) / 16777215.0;
 }
 "#;
+
+pub const FLUID: &str = include_str!("fluid.wgsl.txt");
 
 pub const VOLUME_DENS: &str = r#"
 struct P {
@@ -123,11 +64,46 @@ struct P {
   minx: f32, miny: f32, minz: f32, time: f32,
   sizex: f32, sizey: f32, sizez: f32, fog_h: f32,
   span: f32, windx: f32, windz: f32, stir: f32,
-  sunx: f32, suny: f32, sunz: f32, pad: f32,
+  sunx: f32, suny: f32, sunz: f32, pad: f32, bias: f32,
 };
 @group(0) @binding(0) var<uniform> p: P;
 @group(0) @binding(1) var<storage, read> fluid: array<f32>;
 @group(0) @binding(2) var out: texture_storage_3d<rgba8unorm, write>;
+
+const CELL: f32 = 3.2;
+
+fn cell_hash(ix: i32, iz: i32) -> f32 {
+  var h = (u32(ix) * 374761393u) ^ (u32(iz) * 668265263u);
+  h = (h ^ (h >> 13u)) * 1274126177u;
+  return f32((h ^ (h >> 16u)) & 0x00ffffffu) / 16777215.0;
+}
+
+fn cell_h(ix: i32, iz: i32) -> f32 {
+  let x = f32(ix) * CELL;
+  let z = f32(iz) * CELL;
+  let a = sin(x * 0.21) * 1.6 + cos(z * 0.17 + 1.3) * 1.4
+        + sin((x * 0.07 + z * 0.11) * 1.6) * 2.6
+        + sin(x * 0.45) * cos(z * 0.38) * 0.35;
+  // vale onde a nevoa assenta (o Ocarina poe nevoa no fundo dos vales)
+  let dx = x - 9.0;
+  let dz = z - 7.0;
+  let valley = -3.4 * exp(-(dx * dx + dz * dz) / 110.0);
+  return a * 0.60 + valley + (cell_hash(ix, iz) - 0.5) * 0.35;
+}
+
+fn terrain(x: f32, z: f32) -> f32 {
+  let fx = x / CELL;
+  let fz = z / CELL;
+  let i = i32(floor(fx));
+  let j = i32(floor(fz));
+  let tx = fx - f32(i);
+  let tz = fz - f32(j);
+  let h00 = cell_h(i, j);
+  let h10 = cell_h(i + 1, j);
+  let h01 = cell_h(i, j + 1);
+  let h11 = cell_h(i + 1, j + 1);
+  return mix(mix(h00, h10, tx), mix(h01, h11, tx), tz);
+}
 
 fn hash3(x: i32, y: i32, z: i32) -> f32 {
   var h = (u32(x) * 374761393u) ^ (u32(y) * 668265263u) ^ (u32(z) * 2246822519u);
@@ -161,13 +137,6 @@ fn fbm3(q: vec3<f32>) -> f32 {
   return sum / norm;
 }
 
-fn terrain(x: f32, z: f32) -> f32 {
-  let a = sin(x * 0.21) * 1.25 + cos(z * 0.17 + 1.3) * 1.05
-        + sin((x * 0.07 + z * 0.11) * 1.6) * 1.9
-        + sin(x * 0.45) * cos(z * 0.38) * 0.22;
-  return a * 0.55;
-}
-
 fn dval(i: u32, j: u32) -> f32 { return fluid[j * 160u + i]; }
 
 fn fluid_at(x: f32, z: f32) -> f32 {
@@ -184,24 +153,58 @@ fn fluid_at(x: f32, z: f32) -> f32 {
 }
 
 fn density_at(wx: f32, wy: f32, wz: f32) -> f32 {
-  let drift = vec3<f32>(p.time * 0.35, p.time * 0.06, p.time * 0.18);
-  let q = vec3<f32>(wx * 0.52, wy * 0.62, wz * 0.52) + drift;
+  // deriva lenta: a 0.85 m/s a nuvem trocava de padrao a cada quadro
+  let drift = vec3<f32>(p.time * 0.14, p.time * 0.03, p.time * 0.05);
+  // estica no eixo do vento: faixas horizontais em vez de bolha
+  let q = vec3<f32>(wx * 0.30, wy * 0.46, wz * 0.30) + drift;
   let warp = fbm3(q * 0.55 + vec3<f32>(3.1, 7.7, 1.3));
-  let n = fbm3(q + vec3<f32>(warp * 0.9, warp * 0.4, warp * 0.9));
-  let gx = wx / p.span + 0.5;
-  let gz = wz / p.span + 0.5;
-  if (gx < -0.1 || gx > 1.1 || gz < -0.1 || gz > 1.1) { return 0.0; }
-  let sx = gx - p.windx * p.time / p.span * 6.0;
-  let sz = gz - p.windz * p.time / p.span * 6.0;
+  let n0 = fbm3(q + vec3<f32>(warp * 0.9, warp * 0.4, warp * 0.9));
+  // segunda oitava: bolhas menores por cima da massa grande
+  let n1 = fbm3(q * 2.3 + vec3<f32>(11.0, 3.0, 7.0));
+  let n2 = fbm3(q * 7.0 + vec3<f32>(21.0, 5.0, 13.0));
+  let n3 = fbm3(q * 10.0 + vec3<f32>(41.0, 17.0, 29.0));
+  let n = n0 * 0.56 + n1 * 0.38 + n2 * 0.24 + n3 * 0.10;
+  let gx = (wx - p.minx) / p.sizex;
+  let gz = (wz - p.minz) / p.sizex;
+  if (gx < 0.0 || gx > 1.0 || gz < 0.0 || gz > 1.0) { return 0.0; }
+  let sx = gx - p.windx * p.time * 0.02;
+  let sz = gz - p.windz * p.time * 0.02;
   let field = fluid_at(sx, sz);
   let ground = terrain(wx, wz);
-  let h = max(wy - ground, 0.0) / max(p.fog_h, 0.05);
-  if (h > 1.15) { return 0.0; }
-  let t = clamp((1.0 - h) / 0.62, 0.0, 1.0);
-  let vert = t * t * (3.0 - 2.0 * t);
-  let iso = field * 0.72 + n * 1.05 - (0.54 + h * 0.72);
-  let d = clamp(iso * 3.1, 0.0, 1.0);
-  return d * vert * 1.25;
+  // sistema de particulas: 18 puffs 3D, cada um com centro, raio e ALTURA
+  // proprios. O topo iluminado de cada puff fica numa altura diferente, que
+  // e o que a referencia mostra e a casca unica nao dava.
+  var puff = 0.0;
+  for (var i = 0; i < 13; i = i + 1) {
+    let fi = f32(i);
+    let a = fi * 2.399963;
+    let rad = 1.5 + 9.5 * fract(fi * 0.618034 + 0.07);
+    let px = rad * cos(a) + p.windx;
+    let pz = rad * sin(a) + p.windz;
+    let ph = 0.30 + 2.6 * fract(fi * 0.381966 + 0.13);
+    let pr = 1.0 + 1.9 * fract(fi * 0.754877 + 0.31);
+    let dx = wx - px;
+    let dy = wy - ground - ph;
+    let dz = wz - pz;
+    let d2 = (dx * dx + dy * dy + dz * dz) / (pr * pr);
+    // peso por puff: quem esta do lado esquerdo da tela pesa mais
+    let sl = dot(vec2<f32>(px, pz), vec2<f32>(0.770, 0.638));
+    let wgt = clamp(1.0 + p.bias * sl * 0.11, 0.0, 2.4);
+    puff = puff + wgt * max(0.0, 1.0 - d2 * 0.35);
+  }
+  let hscale = 0.85 + 0.55 * n0;
+  let h = max(wy - ground, 0.0) / max(p.fog_h * hscale, 0.05);
+  if (h > 1.0) { return 0.0; }
+  // a nuvem não encosta no chão: sobe, engorda e se dissolve
+  let lift = smoothstep(0.01, 0.26, h);
+  let fade = 1.0 - smoothstep(0.70, 1.0, h);
+  let vert = lift * fade;
+  let iso = puff * 0.62 + n * 0.55 - (0.80 + h * 0.30);
+  let d = clamp(iso * 6.5, 0.0, 1.0);
+  // sem bola no meio: só esmaece nas bordas da caixa
+  let local = smoothstep(0.0, 0.14, gx) * smoothstep(0.0, 0.14, 1.0 - gx)
+            * smoothstep(0.0, 0.14, gz) * smoothstep(0.0, 0.14, 1.0 - gz);
+  return d * vert * local * 0.85 * p.pad;
 }
 
 @compute @workgroup_size(4, 4, 4)
@@ -226,32 +229,31 @@ struct P {
 @group(0) @binding(0) var<uniform> p: P;
 @group(0) @binding(1) var dens: texture_3d<f32>;
 @group(0) @binding(2) var out: texture_storage_3d<rgba8unorm, write>;
-@group(0) @binding(3) var<uniform> light: vec4<f32>; // xyz = sun dir
 
 @compute @workgroup_size(4, 4, 4)
 fn light_pass(@builtin(global_invocation_id) g: vec3<u32>) {
   if (g.x >= p.nx || g.y >= p.ny || g.z >= p.nz) { return; }
   let d0 = textureLoad(dens, vec3<i32>(i32(g.x), i32(g.y), i32(g.z)), 0).r;
-  if (d0 <= 0.002) {
+  if (d0 <= 0.004) {
     textureStore(out, vec3<i32>(i32(g.x), i32(g.y), i32(g.z)), vec4<f32>(1.0, 0.0, 0.0, 0.0));
     return;
   }
   var occ = 0.0;
   for (var k = 0; k < 4; k = k + 1) {
-    let o = (f32(k) + 0.5) * 0.55;
+    let o = 0.85 + f32(k) * 0.65;
     let wp = vec3<f32>(
       p.minx + (f32(g.x) + 0.5) * p.sizex / f32(p.nx),
       p.miny + (f32(g.y) + 0.5) * p.sizey / f32(p.ny),
-      p.minz + (f32(g.z) + 0.5) * p.sizez / f32(p.nz)) + light.xyz * o;
-    // sample the density texture in volume space
+      p.minz + (f32(g.z) + 0.5) * p.sizez / f32(p.nz))
+      + vec3<f32>(p.sunx, p.suny, p.sunz) * o;
     let uvw = (wp - vec3<f32>(p.minx, p.miny, p.minz)) / vec3<f32>(p.sizex, p.sizey, p.sizez);
     var d = 0.0;
     if (all(uvw >= vec3<f32>(0.0)) && all(uvw <= vec3<f32>(1.0))) {
-      d = textureLoad(dens, vec3<i32>(vec3<u32>(uvw * vec3<f32>(f32(p.nx), f32(p.ny), f32(p.nz)))), 0).r;
+      d = textureLoad(dens, vec3<i32>(uvw * vec3<f32>(f32(p.nx), f32(p.ny), f32(p.nz))), 0).r;
     }
     occ = occ + d;
   }
-  let vis = exp(-occ * 0.85);
+  let vis = exp(-occ * 1.35);
   textureStore(out, vec3<i32>(i32(g.x), i32(g.y), i32(g.z)), vec4<f32>(vis, d0, 0.0, 0.0));
 }
 "#;
@@ -268,21 +270,64 @@ struct Cam {
   misc2: vec4<f32>,   // char x, char z, blob radius, stir
   vol: vec4<f32>,     // min xyz, size x
   vol2: vec4<f32>,    // size yz, unused
+  misc3: vec4<f32>,   // amb_shade, unused
 };
 @group(0) @binding(0) var<uniform> u: Cam;
 @group(0) @binding(1) var samp: sampler;
 @group(0) @binding(2) var dens: texture_3d<f32>;
 @group(0) @binding(3) var vis: texture_3d<f32>;
+@group(0) @binding(8) var vis2: texture_3d<f32>;
+@group(0) @binding(9) var vis3: texture_3d<f32>;
 @group(0) @binding(4) var char_col: texture_2d<f32>;
 @group(0) @binding(5) var char_dep: texture_2d<f32>;
 @group(0) @binding(6) var shadow: texture_depth_2d;
 @group(0) @binding(7) var<uniform> light_vp: mat4x4<f32>;
 
+const CELL: f32 = 3.2;
+
+fn cell_hash(ix: i32, iz: i32) -> f32 {
+  var h = (u32(ix) * 374761393u) ^ (u32(iz) * 668265263u);
+  h = (h ^ (h >> 13u)) * 1274126177u;
+  return f32((h ^ (h >> 16u)) & 0x00ffffffu) / 16777215.0;
+}
+
+fn cell_h(ix: i32, iz: i32) -> f32 {
+  let x = f32(ix) * CELL;
+  let z = f32(iz) * CELL;
+  let a = sin(x * 0.21) * 1.6 + cos(z * 0.17 + 1.3) * 1.4
+        + sin((x * 0.07 + z * 0.11) * 1.6) * 2.6
+        + sin(x * 0.45) * cos(z * 0.38) * 0.35;
+  // vale onde a nevoa assenta (o Ocarina poe nevoa no fundo dos vales)
+  let dx = x - 9.0;
+  let dz = z - 7.0;
+  let valley = -3.4 * exp(-(dx * dx + dz * dz) / 110.0);
+  return a * 0.60 + valley + (cell_hash(ix, iz) - 0.5) * 0.35;
+}
+
 fn terrain(x: f32, z: f32) -> f32 {
-  let a = sin(x * 0.21) * 1.25 + cos(z * 0.17 + 1.3) * 1.05
-        + sin((x * 0.07 + z * 0.11) * 1.6) * 1.9
-        + sin(x * 0.45) * cos(z * 0.38) * 0.22;
-  return a * 0.55;
+  let fx = x / CELL;
+  let fz = z / CELL;
+  let i = i32(floor(fx));
+  let j = i32(floor(fz));
+  let tx = fx - f32(i);
+  let tz = fz - f32(j);
+  let h00 = cell_h(i, j);
+  let h10 = cell_h(i + 1, j);
+  let h01 = cell_h(i, j + 1);
+  let h11 = cell_h(i + 1, j + 1);
+  return mix(mix(h00, h10, tx), mix(h01, h11, tx), tz);
+}
+
+fn facet_normal(x: f32, z: f32) -> vec3<f32> {
+  let i = i32(floor(x / CELL));
+  let j = i32(floor(z / CELL));
+  let h00 = cell_h(i, j);
+  let h10 = cell_h(i + 1, j);
+  let h01 = cell_h(i, j + 1);
+  let h11 = cell_h(i + 1, j + 1);
+  let dhx = (h10 + h11) * 0.5 - (h00 + h01) * 0.5;
+  let dhz = (h01 + h11) * 0.5 - (h00 + h10) * 0.5;
+  return normalize(vec3<f32>(-dhx / CELL, 1.0, -dhz / CELL));
 }
 
 fn ray_dir(uv: vec2<f32>) -> vec3<f32> {
@@ -294,24 +339,39 @@ fn ray_dir(uv: vec2<f32>) -> vec3<f32> {
   return normalize(s * ndc.x * tanh * u.focus.w + up * ndc.y * tanh + f);
 }
 
+// Marcha com passo fixo ate trocar de sinal e depois bisseca: o ponto fixo
+// antigo oscilava no chao facetado e desenhava aneis de contorno.
 fn trace_floor(eye: vec3<f32>, d: vec3<f32>) -> f32 {
   if (d.y > -0.002) { return u.misc.w; }
-  var t = (0.0 - eye.y) / d.y;
-  for (var i = 0; i < 6; i = i + 1) {
-    let p = eye + d * max(t, 0.01);
-    let th = terrain(p.x, p.z);
-    let tn = (th - eye.y) / d.y;
-    if (abs(tn - t) < 0.02) { t = tn; break; }
-    t = tn;
+  var t = 0.2;
+  var prev = eye.y + d.y * t - terrain(eye.x + d.x * t, eye.z + d.z * t);
+  for (var i = 0; i < 40; i = i + 1) {
+    let t2 = t + 1.6;
+    let p2 = eye + d * t2;
+    let h2 = p2.y - terrain(p2.x, p2.z);
+    if (h2 < 0.0) {
+      var a = t;
+      var b = t2;
+      for (var k = 0; k < 8; k = k + 1) {
+        let m = (a + b) * 0.5;
+        let pm = eye + d * m;
+        if (pm.y - terrain(pm.x, pm.z) < 0.0) { b = m; } else { a = m; }
+      }
+      return (a + b) * 0.5;
+    }
+    prev = h2;
+    t = t2;
+    if (t > u.misc.w) { break; }
   }
-  return clamp(t, 0.05, u.misc.w);
+  return u.misc.w;
 }
 
-// O mapa de sombra do personagem ainda não está no passe da GPU: o blob no
-// chão segura a leitura. (TODO: subir o depth map e usar aqui.)
 fn sun_vis(p: vec3<f32>) -> f32 {
-  _ = p; _ = light_vp; _ = shadow;
-  return 1.0;
+  let c = light_vp * vec4<f32>(p, 1.0);
+  let uv = vec2<f32>(c.x * 0.5 + 0.5, 1.0 - (c.y * 0.5 + 0.5));
+  if (uv.x < 0.0 || uv.y < 0.0 || uv.x >= 1.0 || uv.y >= 1.0) { return 1.0; }
+  let d = textureSampleLevel(shadow, samp, uv, 0.0);
+  return select(1.0, 0.0, c.z - 0.02 > d);
 }
 
 fn hg(cos_t: f32, g: f32) -> f32 {
@@ -327,12 +387,57 @@ fn vol_dens(p: vec3<f32>) -> f32 {
   return textureSampleLevel(dens, samp, uvw, 0.0).r;
 }
 
+fn vol_vis3(p: vec3<f32>) -> f32 {
+  let mn = u.vol.xyz;
+  let sz = vec3<f32>(u.vol.w, u.vol2.x, u.vol2.y);
+  let uvw = (p - mn) / sz;
+  if (any(uvw < vec3<f32>(0.0)) || any(uvw > vec3<f32>(1.0))) { return 1.0; }
+  return textureSampleLevel(vis3, samp, uvw, 0.0).r;
+}
+
+fn vol_vis2(p: vec3<f32>) -> f32 {
+  let mn = u.vol.xyz;
+  let sz = vec3<f32>(u.vol.w, u.vol2.x, u.vol2.y);
+  let uvw = (p - mn) / sz;
+  if (any(uvw < vec3<f32>(0.0)) || any(uvw > vec3<f32>(1.0))) { return 1.0; }
+  return textureSampleLevel(vis2, samp, uvw, 0.0).r;
+}
+
 fn vol_vis(p: vec3<f32>) -> f32 {
   let mn = u.vol.xyz;
   let sz = vec3<f32>(u.vol.w, u.vol2.x, u.vol2.y);
   let uvw = (p - mn) / sz;
   if (any(uvw < vec3<f32>(0.0)) || any(uvw > vec3<f32>(1.0))) { return 1.0; }
   return textureSampleLevel(vis, samp, uvw, 0.0).r;
+}
+
+fn hash13(p: vec3<f32>) -> f32 {
+  var q = fract(p * 0.3183099 + vec3<f32>(0.1, 0.2, 0.3));
+  q = q * 17.0;
+  return fract(q.x * q.y * q.z * (q.x + q.y + q.z));
+}
+
+fn vnoise(p: vec3<f32>) -> f32 {
+  let i = floor(p);
+  let f = fract(p);
+  let u = f * f * (3.0 - 2.0 * f);
+  let a = mix(hash13(i), hash13(i + vec3<f32>(1.0, 0.0, 0.0)), u.x);
+  let b = mix(hash13(i + vec3<f32>(0.0, 1.0, 0.0)), hash13(i + vec3<f32>(1.0, 1.0, 0.0)), u.x);
+  let c = mix(hash13(i + vec3<f32>(0.0, 0.0, 1.0)), hash13(i + vec3<f32>(1.0, 0.0, 1.0)), u.x);
+  let d = mix(hash13(i + vec3<f32>(0.0, 1.0, 1.0)), hash13(i + vec3<f32>(1.0, 1.0, 1.0)), u.x);
+  return mix(mix(a, b, u.y), mix(c, d, u.y), u.z);
+}
+
+fn fog_noise(q: vec3<f32>) -> f32 {
+  var s = 0.0;
+  var amp = 0.55;
+  var p = q;
+  for (var i = 0; i < 4; i = i + 1) {
+    s = s + amp * vnoise(p);
+    p = p * 2.07 + vec3<f32>(3.1, 1.7, 5.3);
+    amp = amp * 0.5;
+  }
+  return s;
 }
 
 fn aces(x: vec3<f32>) -> vec3<f32> {
@@ -356,67 +461,61 @@ fn fs(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
   let far = u.misc.w;
   let t_end = min(min(t_floor, t_char), far);
 
-  // ---- fog: adaptive march ------------------------------------------------
-  var trans = 1.0;
-  var lum = vec3<f32>(0.0);
-  let phase = hg(dot(d, u.sun.xyz), 0.42);
-  let stride = 0.95;
-  var t = 0.35 + 0.9 * fract(sin(frag.x * 12.9898 + frag.y * 78.233) * 43758.5453) * stride;
-  while (t < t_end && trans > 0.015) {
-    let p = u.eye.xyz + d * (t + stride * 0.5);
-    if (vol_dens(p) > 0.02) {
-      let sub = 3.0;
-      let ds = stride / sub;
-      for (var k = 0; k < 3; k = k + 1) {
-        let tt = t + (f32(k) + 0.5) * ds;
-        if (tt > t_end) { break; }
-        let pp = u.eye.xyz + d * tt;
-        let near = clamp((tt - 0.45) / 1.7, 0.0, 1.0);
-        let dens = vol_dens(pp) * near * near;
-        if (dens > 0.002) {
-          let v = vol_vis(pp) * near;
-          let sun = v * phase;
-          let amb = 0.12 + 0.10 * (1.0 - clamp(pp.y / max(u.misc.x, 0.1), 0.0, 1.0));
-          let lit = u.sun_color.xyz * sun * 1.55 + vec3<f32>(amb * 0.62, amb * 0.72, amb * 0.95);
-          let a = trans * dens * ds;
-          lum = lum + lit * a;
-          trans = trans * exp(-dens * ds * 1.45);
-          if (trans < 0.015) { break; }
-        }
+  // ---- OoT: fog de distancia + planos de nevoa rolando ------------------
+  // O N64 nao tinha volumetria: era fog linear por distancia (RDP) mais
+  // quads grandes de nevoa com textura rolando. E isso que da o look do
+  // Ocarina: bandas macias, sem "casca", e barato.
+  let fog_col = vec3<f32>(0.175, 0.162, 0.138);
+  var fog = 1.0 - exp(-t_end * 0.028);
+  if (d.y < -0.02) {
+    for (var i = 0; i < 3; i = i + 1) {
+      let fi = f32(i);
+      let h = 0.45 + fi * 1.55;
+      let tp = (u.eye.y - h) / -d.y;
+      if (tp > 0.4 && tp < far) {
+        let wp = u.eye.xyz + d * tp;
+        // a banda so existe onde flutua acima do terreno (nevoa no vale)
+        if (wp.y < terrain(wp.x, wp.z) + 0.05) { continue; }
+        let sp = 0.16 + fi * 0.035;
+        let q = vec3<f32>(wp.x * sp, 3.7 + fi * 11.0, wp.z * sp)
+              + vec3<f32>(u.sun.w * (0.05 + fi * 0.02), 0.0, u.sun.w * 0.03);
+        let n = fog_noise(q);
+        let wisp = smoothstep(0.38, 0.62, n);
+        let depth = 1.0 - smoothstep(0.55, 1.0, tp / max(t_end, 0.01));
+        fog = fog + wisp * depth * (0.62 - fi * 0.11);
       }
     }
-    t = t + stride;
   }
+  fog = clamp(fog, 0.0, 0.94);
+  let trans = 1.0 - fog;
+  let lum = fog_col * fog;
 
-  // ---- surface ------------------------------------------------------------
   var surf = vec3<f32>(0.0);
   if (t_char < min(t_floor, far)) {
     surf = textureLoad(char_col, vec2<i32>(frag.xy), 0).rgb;
   } else if (t_floor < far) {
     let p = u.eye.xyz + d * t_floor;
-    let e = 0.35;
-    let hx = terrain(p.x + e, p.z) - terrain(p.x - e, p.z);
-    let hz = terrain(p.x, p.z + e) - terrain(p.x, p.z - e);
-    let n = normalize(vec3<f32>(-hx, 2.0 * e, -hz));
-    let cx = i32(floor(p.x * 2.6 + 1000.0)) & 1;
-    let cz = i32(floor(p.z * 2.6 + 1000.0)) & 1;
-    let check = select(1.0, 0.93, ((cx ^ cz) != 0));
-    let gx = fract(p.x * 2.6 + 1000.0);
-    let gz = fract(p.z * 2.6 + 1000.0);
-    var wear = check;
-    if (gx < 0.008 || gz < 0.008) { wear = wear * 0.86; }
+    let n = facet_normal(p.x, p.z);
+    let cx = i32(floor(p.x * 0.8 + 1000.0)) & 1;
+    let cz = i32(floor(p.z * 0.8 + 1000.0)) & 1;
+    let check = select(1.0, 0.58, ((cx ^ cz) != 0));
+    let gx = fract(p.x * 0.8 + 1000.0);
+    let gz = fract(p.z * 0.8 + 1000.0);
+    // junta suave: a faixa de 2,5 cm era sub-pixel e serrilhava
+    let edge = min(min(gx, 1.0 - gx), min(gz, 1.0 - gz));
+    var wear = check * (0.78 + 0.22 * smoothstep(0.0, 0.06, edge));
     let base = u.ground.xyz * wear;
     let ndl = max(dot(n, u.sun.xyz), 0.0);
     let sv = sun_vis(p + vec3<f32>(0.0, 0.02, 0.0));
     let blob = 1.0 - clamp(length(p.xz - u.misc2.xy) / max(u.misc2.z, 0.1), 0.0, 1.0);
-    let ao = 1.0 - 0.55 * blob * blob;
-    let sky = (n.y * 0.5 + 0.5) * 0.16;
-    let lit = base * (0.10 + 1.05 * ndl * sv + sky * 0.5) + u.sun_color.xyz * ndl * sv * 0.045;
-    let aerial = 1.0 - exp(-t_floor * 0.012);
-    surf = mix(lit * ao, u.sky.xyz * 1.6, clamp(aerial, 0.0, 1.0));
+    let ao = 1.0 - 0.30 * blob * blob;
+    let sky = (n.y * 0.5 + 0.5) * 0.10;
+    let lit = base * (0.55 + 1.75 * ndl * sv + sky * 0.45) + u.sun_color.xyz * ndl * sv * 0.10;
+    let aerial = 1.0 - exp(-t_floor * 0.008);
+    surf = mix(lit * ao, u.sky.xyz * 1.05, clamp(aerial, 0.0, 1.0));
   } else {
     let up = d.y * 0.5 + 0.5;
-    surf = u.sky.xyz * (0.5 + up * 1.1);
+    surf = u.sky.xyz * (0.32 + up * 0.85);
     let sun_amt = pow(max(dot(d, u.sun.xyz), 0.0), 6.0);
     surf = surf + u.sun_color.xyz * sun_amt * 0.22;
   }
@@ -425,6 +524,13 @@ fn fs(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
   let v = 1.0 - dot(uv - 0.5, uv - 0.5) * 0.55;
   c = c * v * u.misc.z;
   c = pow(aces(c), vec3<f32>(1.0 / 2.2));
+  c = c * vec3<f32>(1.02, 1.0, 0.985) + vec3<f32>(0.006, 0.005, 0.004);
+  // curva de tom: levanta so o miolo (0.30-0.44) e comprime o topo (>0.62).
+  // O piso (<0.26) e a faixa 0.55 nao se movem.
+  let ylum = dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
+  let mid = 0.020 * smoothstep(0.27, 0.39, ylum) * (1.0 - smoothstep(0.46, 0.60, ylum));
+  let top = 0.040 * smoothstep(0.60, 0.95, ylum);
+  c = clamp(c + vec3<f32>(mid - top), vec3<f32>(0.0), vec3<f32>(1.0));
   return vec4<f32>(c, 1.0);
 }
 "#;
@@ -433,7 +539,8 @@ pub const CHAR: &str = r#"
 struct U {
   vp: mat4x4<f32>,
   model: mat4x4<f32>,
-  sun: vec4<f32>,      // dir + exposure
+  eye: vec4<f32>,
+  sun: vec4<f32>,
   joints: array<mat4x4<f32>, 32>,
 };
 @group(0) @binding(0) var<uniform> u: U;
@@ -477,17 +584,24 @@ fn vs(v: In) -> Out {
   return o;
 }
 
+struct FragOut {
+  @location(0) color: vec4<f32>,
+  @location(1) dist: vec4<f32>,
+};
+
 @fragment
-fn fs(in: Out) -> @location(0) vec4<f32> {
+fn fs(in: Out) -> FragOut {
   let t = textureSampleLevel(tex, samp, in.uv, 0.0);
   if (t.a < 0.5) { discard; }
   let n = normalize(in.nrm);
   let ndl = max(dot(n, u.sun.xyz), 0.0);
-  let amb = 0.34 + 0.22 * (n.y * 0.5 + 0.5);
+  let amb = 0.52 + 0.26 * (n.y * 0.5 + 0.5);
   let fills = max(dot(n, normalize(vec3<f32>(0.3, 0.5, -0.8))), 0.0) * 0.28;
-  let base = t.rgb;
-  let c = base * (amb + ndl * 1.35 + fills);
-  return vec4<f32>(c, 1.0);
+  let c = t.rgb * (amb + ndl * 1.9 + fills);
+  var o: FragOut;
+  o.color = vec4<f32>(c, 1.0);
+  o.dist = vec4<f32>(length(in.world - u.eye.xyz), 0.0, 0.0, 1.0);
+  return o;
 }
 "#;
 
@@ -518,10 +632,5 @@ fn vs(v: In) -> @builtin(position) vec4<f32> {
   if (wsum < 0.001) { skinned = v.pos; }
   let world = (u.model * vec4<f32>(skinned, 1.0)).xyz;
   return u.vp * vec4<f32>(world, 1.0);
-}
-
-@fragment
-fn fs(in: @builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
-  return vec4<f32>(0.0, 0.0, 0.0, 1.0);
 }
 "#;

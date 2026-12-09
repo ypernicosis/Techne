@@ -56,6 +56,19 @@ pub struct Look {
     pub sky: [f32; 3],
     pub ground: [f32; 3],
     pub exposure: f32,
+    /// Multiplicador da densidade da névoa (o filme usa menos que o jogo).
+    pub density: f32,
+    /// Distância (m) em que a névoa começa na frente da câmera. O jogo precisa
+    /// de um campo limpo em volta; o filme quer fumaça já no primeiro plano.
+    /// Passo da marcha do volume (m). Menor = mais fino e mais caro.
+    pub march: f32,
+    pub near_clear: f32,
+    /// Intensidade da luz de preenchimento espelhada (sem sombra).
+    pub fill: f32,
+    /// Quanto o termo ambiente e sombreado pelo terceiro bake (0..1).
+    pub amb_shade: f32,
+    /// Vies de peso dos puffs na direcao da esquerda da tela.
+    pub bias: f32,
     pub label: String,
     pub sub: String,
     /// 0 = the plain field, 1 = the same field with a curl warp (the "+ stir" panel).
@@ -71,11 +84,17 @@ impl Default for Look {
             fog_height: 6.5,
             haze: 0.10,
             wind: v3(0.22, 0.0, 0.05),
-            sun: v3(-0.55, 0.72, 0.42).norm(),
-            sun_color: [1.0, 0.82, 0.62],
-            sky: [0.018, 0.024, 0.036],
-            ground: [0.052, 0.050, 0.048],
+            sun: v3(0.55, 0.74, -0.38).norm(),
+            sun_color: [1.0, 0.925, 0.815],
+            sky: [0.068, 0.061, 0.050],
+            ground: [0.195, 0.186, 0.169],
             exposure: 1.0,
+            density: 1.0,
+            near_clear: 6.0,
+            fill: 0.0,
+            amb_shade: 0.0,
+            bias: 0.0,
+            march: 0.55,
             label: String::new(),
             sub: String::new(),
             stir: 0.0,
@@ -83,17 +102,66 @@ impl Default for Look {
     }
 }
 
-pub fn terrain_h(look: &Look, x: f32, z: f32) -> f32 {
+/// Side of one tile of the low-poly ground — the reference's floor is a coarse
+/// quad mesh, not a smooth heightfield.
+pub const CELL: f32 = 3.2;
+
+#[inline]
+pub fn cell_hash(ix: i32, iz: i32) -> f32 {
+    let mut h = (ix as u32).wrapping_mul(374761393) ^ (iz as u32).wrapping_mul(668265263);
+    h = (h ^ (h >> 13)).wrapping_mul(1274126177);
+    ((h ^ (h >> 16)) & 0x00ff_ffff) as f32 / 16777215.0
+}
+
+/// Height at a tile corner: the rolling hills plus a per-tile jitter, so the
+/// quads tip at slightly different angles (that is what makes it read faceted).
+#[inline]
+pub fn cell_h(look: &Look, ix: i32, iz: i32) -> f32 {
     match look.terrain {
         Terrain::Flat => 0.0,
         Terrain::Hills => {
-            let a = (x * 0.21).sin() * 1.25
-                + (z * 0.17 + 1.3).cos() * 1.05
-                + ((x * 0.07 + z * 0.11) * 1.6).sin() * 1.9
-                + (x * 0.45).sin() * (z * 0.38).cos() * 0.22;
-            a * 0.55
+            let x = ix as f32 * CELL;
+            let z = iz as f32 * CELL;
+            let a = (x * 0.21).sin() * 1.6
+                + (z * 0.17 + 1.3).cos() * 1.4
+                + ((x * 0.07 + z * 0.11) * 1.6).sin() * 2.6
+                + (x * 0.45).sin() * (z * 0.38).cos() * 0.35;
+            // vale onde a nevoa assenta (o Ocarina poe nevoa no fundo dos vales)
+            let dx = x - 9.0;
+            let dz = z - 7.0;
+            let valley = -3.4 * (-(dx * dx + dz * dz) / 110.0).exp();
+            a * 0.60 + valley + (cell_hash(ix, iz) - 0.5) * 0.35
         }
     }
+}
+
+pub fn terrain_h(look: &Look, x: f32, z: f32) -> f32 {
+    let fx = x / CELL;
+    let fz = z / CELL;
+    let i = fx.floor() as i32;
+    let j = fz.floor() as i32;
+    let tx = fx - i as f32;
+    let tz = fz - j as f32;
+    let h00 = cell_h(look, i, j);
+    let h10 = cell_h(look, i + 1, j);
+    let h01 = cell_h(look, i, j + 1);
+    let h11 = cell_h(look, i + 1, j + 1);
+    let a = h00 * (1.0 - tx) + h10 * tx;
+    let b = h01 * (1.0 - tx) + h11 * tx;
+    a * (1.0 - tz) + b * tz
+}
+
+/// Flat normal of the tile under (x, z) — the low-poly facet.
+pub fn facet_normal(look: &Look, x: f32, z: f32) -> V3 {
+    let i = (x / CELL).floor() as i32;
+    let j = (z / CELL).floor() as i32;
+    let h00 = cell_h(look, i, j);
+    let h10 = cell_h(look, i + 1, j);
+    let h01 = cell_h(look, i, j + 1);
+    let h11 = cell_h(look, i + 1, j + 1);
+    let dhx = (h10 + h11) * 0.5 - (h00 + h01) * 0.5;
+    let dhz = (h01 + h11) * 0.5 - (h00 + h10) * 0.5;
+    v3(-dhx / CELL, 1.0, -dhz / CELL).norm()
 }
 
 /// The terrain cached in a grid: the analytic height costs four sin/cos and the
