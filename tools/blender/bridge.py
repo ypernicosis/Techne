@@ -17,7 +17,7 @@ import sys
 import time
 
 HOST = "127.0.0.1"
-PORT = 9876
+PORT = int(__import__("os").environ.get("BLENDER_MCP_PORT", "9876"))
 
 
 class Blender:
