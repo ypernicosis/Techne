@@ -126,11 +126,11 @@ fn main() -> eframe::Result<()> {
         if studio {
             app.enter_studio();
             let kind = match start.as_deref() {
-                Some("literature") | Some("literatura") => Some(crate::studios::Kind::Literature),
+                Some("letter") | Some("literature") | Some("literatura") | Some("letras") => Some(crate::studios::Kind::Literature),
                 Some("visual") => Some(crate::studios::Kind::Visual),
                 Some("cinema") => Some(crate::studios::Kind::Cinema),
                 Some("audio") | Some("áudio") => Some(crate::studios::Kind::Audio),
-                Some("dev") => Some(crate::studios::Kind::Dev),
+                Some("dev") | Some("developer") | Some("desenvolvimento") => Some(crate::studios::Kind::Dev),
                 _ => None,
             };
             if let Some(k) = kind {

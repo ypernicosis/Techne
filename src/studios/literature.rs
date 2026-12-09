@@ -20,7 +20,7 @@ impl App {
     /// The literature studio screen. Returns false when a note or a tab takes
     /// over (the note editor is where a chapter is actually written).
     pub(crate) fn literature_ui(&mut self, st: &mut Studio, ui: &mut egui::Ui) -> bool {
-        let act = header(self, st, ui, "literature studio", "livros, fanfics, roteiros");
+        let act = header(self, st, ui, "letter studio", "livros, fanfics, roteiros");
         if act.back {
             st.kind = crate::studios::Kind::Home;
             return true;

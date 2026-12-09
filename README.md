@@ -8,7 +8,7 @@ O ateliet é o lugar onde as coisas são pensadas. O techne é onde elas são fe
 
 | estúdio | o ofício | o que já funciona |
 | --- | --- | --- |
-| **literature** | livros, fanfics, roteiros, quadrinhos | estante do Scriptorium, manuscrito em capítulos, personagens, enredo, mundo, mapas, capa, diagramação, PDF, trilha |
+| **letter** | livros, fanfics, roteiros, quadrinhos | estante do Scriptorium, manuscrito em capítulos, personagens, enredo, mundo, mapas, capa, diagramação, PDF, trilha |
 | **visual** | desenhos, mangá, storyboard, design, 3D, têxtil | **dois modos**: **pintura**, a mesa do Clip Studio Paint sobre o motor de `.storyboard` (páginas, pincéis, camadas, referências, animática, `.clip`/PSD), e **modelagem**, a arquitetura do Blender reescrita em Rust (data-blocks, BMesh, depsgraph, catmull-clark/espelho/matriz/espessura/chanfro, viewport por software, `.tmodel`/OBJ/STL, **personagem low-poly** com cabeça, cabelo e portão de malha); **materiais** (biblioteca do Pinterest no cofre) e **renda procedural** (Chantilly, guipure, Alençon, Cluny, crochê, eyelet, point d'esprit) atravessam os dois modos; retícula e bordas rasgadas |
 | **cinema** | edição de vídeo, montagem, motion design | compositor de camadas com texto, sólido, forma, imagem e vídeo; transform, opacidade, keyframes, blend e efeitos (blur, glow, sombra, rim light, retícula e bordas rasgadas); **luz** (sprite light, sombra, normal map OpenGL/DirectX, aplicada à camada); **curvas de animação com resposta elástica (EaseIt)**, **alinhar e distribuir camadas (AlignIt)**, **presets de movimento (QuickIt)** e **marcadores de batida (BeatIt, BPM manual)**; importa `.ecproj` do EffectCraft; prévia e MP4 pelo ffmpeg |
 | **audio** | trilha, arranjo, mixagem, gravação, dublagem, beatmaking | sessão com faixas e clipes não destrutivos, leitura exata de WAV/RF64/AIFF (float 32, 24-bit), cache de forma de onda, arranjo com snap/fades/marcadores/loop, mixer com ganho/pan, export de mix e stems, **inserts VST3/AU e faixa de instrumento MIDI** (com o FL Studio como AU), importação de pasta de stems com tempo e seções, gravação e sequenciador 4×16 |
@@ -52,7 +52,7 @@ as notas `.md` são do ateliet, os formatos `.t*`, `.storyboard`, `.ecproj`,
 `.forma` e os produtos dos estúdios são do techne, e imagens/áudio/vídeo são
 mídia compartilhada. A regra completa está em [docs/FORMATOS.md](docs/FORMATOS.md).
 
-O techne abre no hub, só com os cinco estúdios. `--studio=literature|visual|cinema|audio|dev` abre um estúdio. As notas ficam no ateliet; os dois apps compartilham o mesmo cofre e podem rodar ao mesmo tempo (o botão **ateliet** do hub e o **abrir no ateliet** do literature abrem o outro app).
+O techne abre no hub, só com os cinco estúdios. `--studio=letter|visual|cinema|audio|developer` (e os nomes antigos `literature`, `dev`) abre um estúdio. As notas ficam no ateliet; os dois apps compartilham o mesmo cofre e podem rodar ao mesmo tempo (o botão **ateliet** do hub e o **abrir no ateliet** do letter abrem o outro app).
 
 A interface segue a estrutura dos programas de referência — a mesa do Clip Studio Paint na pintura, a dualidade objeto/editar do Blender na modelagem, o compositor do EffectCraft no cinema, o fluxo esquema → placa do KiCad no dev — mas com o cromo do ateliet: menus de texto, rails mudos, versalete e fios de cabelo. O módulo comum é `src/studios/chrome.rs`.
 

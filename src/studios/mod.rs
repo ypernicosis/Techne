@@ -57,7 +57,7 @@ impl Kind {
     pub fn label(self) -> &'static str {
         match self {
             Kind::Home => "techne",
-            Kind::Literature => "literature studio",
+            Kind::Literature => "letter studio",
             Kind::Visual => "visual studio",
             Kind::Cinema => "cinema studio",
             Kind::Audio => "audio studio",

@@ -37,7 +37,7 @@ impl Studio {
     /// The name on screen.
     pub fn label(self) -> &'static str {
         match self {
-            Studio::Literature => "Literature",
+            Studio::Literature => "Letter",
             Studio::Visual => "Visual",
             Studio::Cinema => "Cinema",
             Studio::Audio => "Audio",

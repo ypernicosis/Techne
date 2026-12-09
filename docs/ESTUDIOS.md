@@ -6,7 +6,7 @@ Os dois apps compartilham o mesmo cofre e podem ficar abertos ao mesmo tempo.
 
 ```
 techne (hub)
-├── literature studio   livros, fanfics, roteiros
+├── letter studio       livros, fanfics, roteiros
 ├── visual studio       pintura (Clip Studio) e modelagem 3D (Blender)
 ├── cinema studio       composição, keyframes, motion, luz, MP4
 ├── audio studio        arranjo, mixer, corte, gravação, beat
@@ -18,8 +18,8 @@ techne (hub)
 
 | | |
 | --- | --- |
-| ![O hub](screenshots/techne.png) | ![Uma obra](screenshots/obra.png) |
-| ![Literature](screenshots/literature.png) | ![Pintura](screenshots/visual.png) |
+| ![O hub](screenshots/hub.png) | ![Uma obra](screenshots/obra.png) |
+| ![Letter](screenshots/letter.png) | ![Pintura](screenshots/visual.png) |
 | ![Cinema](screenshots/cinema.png) | ![Cinema: .ecproj](screenshots/cinema-ecproj.png) |
 | ![Modelagem 3D](screenshots/modelagem-3d.png) | ![Materiais](screenshots/materiais.png) |
 | ![Audio](screenshots/audio-arranjo.png) | ![Cinema: luz](screenshots/cinema-luz.png) |
@@ -106,8 +106,8 @@ A ferramenta saiu do visual e vive onde o produto dela é usado:
 `src/studios/bridge.rs` encontra o executável do ateliet (`ATELIET_BIN`, o app
 em `/Applications`, ou o build em `ateliet/target/{debug,release}`) e o abre
 no cofre ou numa nota. O botão **ateliet** do hub abre o cofre; o **abrir no
-ateliet** do literature abre a nota do livro selecionado. O contrário também
-funciona: `techne <vault> --studio=literature` pode ser chamado de fora.
+ateliet** do letter abre a nota do livro selecionado. O contrário também
+funciona: `techne <vault> --studio=letter` pode ser chamado de fora.
 
 Os dois apps não usam IPC nem locks. O cofre é a fonte da verdade: o watcher
 do techne atualiza o índice e o do ateliet faz o mesmo, então o que um grava
@@ -246,6 +246,14 @@ cabeça, o cabelo e roda o portão. O CLI `techne-character` faz o mesmo fora do
 app (`demo`, `head`, `hair`, `check`, `sheet`, `recipe`). As fotos são medidas
 por `tools/lowpoly/reference.py` (MediaPipe FaceMesh), e o MCP `lowpoly` expõe
 tudo a um agente.
+
+### Retrato 3D
+
+`docs/lowpoly/RETRATO.md` documenta o caminho foto → malha 3DMM → textura →
+render, com as ferramentas em `tools/portrait/` e o resultado em
+`models/retrato_final/` (38.365 v / 76.074 tris). É uma superfície facial 3D
+(textura projetada da foto), não uma cabeça fechada; o documento lista as
+tentativas de busto e por que a retopologia ainda é necessária.
 
 ### Materiais, renda e retícula
 

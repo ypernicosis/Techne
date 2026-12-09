@@ -69,7 +69,7 @@ configuração, sem locks:
 
 `core/src/vault_layout.rs` classifica cada arquivo e o hub mostra a contagem.
 O botão **ateliet** abre o outro app no mesmo cofre; o **abrir no ateliet** do
-literature abre a nota do livro. Os watchers dos dois veem as gravações um do
+letter abre a nota do livro. Os watchers dos dois veem as gravações um do
 outro.
 
 ## Formatos de projeto dos apps de referência
