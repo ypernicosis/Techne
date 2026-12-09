@@ -21,6 +21,9 @@ pub enum Tab {
     Schematic,
     Board,
     Sim,
+    Motor,
+    /// The game-asset light: rim-lit sprite, normal map and GLSL.
+    Game,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -52,8 +55,41 @@ struct Cfg {
     pcb: String,
 }
 
+/// The dev studio's own engine viewport: a worker owns the simulation and the
+/// renderer, the UI only uploads the last frame as a texture.
+pub struct Motor {
+    pub tx: Option<mpsc::Sender<MotorCmd>>,
+    pub rx: Option<Receiver<MotorMsg>>,
+    pub tex: Option<egui::TextureHandle>,
+    pub scene: usize,
+    pub playing: bool,
+    pub status: String,
+    pub model: Option<PathBuf>,
+    pub size: (usize, usize),
+}
+
+pub enum MotorCmd {
+    Scene(usize),
+    Play(bool),
+    Shot,
+    Export(PathBuf),
+}
+
+pub enum MotorMsg {
+    Frame(usize, usize, Vec<u8>),
+    Status(String),
+}
+
+impl Default for Motor {
+    fn default() -> Self {
+        Motor { tx: None, rx: None, tex: None, scene: 0, playing: true, status: String::new(), model: None, size: (480, 270) }
+    }
+}
+
 pub struct Dev {
     pub tab: Tab,
+    pub motor: Motor,
+    pub light: crate::studios::light::LightTool,
     pub folder: Option<PathBuf>,
     files: Vec<String>,
     pub open: Option<String>,
@@ -103,6 +139,8 @@ impl Default for Dev {
         pcb.update_from_schematic(&schematic);
         Dev {
             tab: Tab::Schematic,
+            motor: Motor::default(),
+            light: crate::studios::light::LightTool::default(),
             folder: None,
             files: Vec::new(),
             open: None,
@@ -182,6 +220,8 @@ impl Dev {
                 "placa" | "board" => Tab::Board,
                 "projeto" | "code" => Tab::Code,
                 "sim" | "simulacao" => Tab::Sim,
+                "motor" | "engine" => Tab::Motor,
+                "jogo" | "game" | "luz" | "light" => Tab::Game,
                 _ => Tab::Schematic,
             };
         } else if self.folder.is_none() {
@@ -461,24 +501,29 @@ impl App {
         }
         let Some(root) = self.vault.as_ref().map(|v| v.root.clone()) else { return true };
         st.dev.poll_run(ui.ctx());
+        ui.add_space(6.0);
+        let tabs = [(crate::icons::CODE, "projeto", Tab::Code), (crate::icons::ZAP, "esquema", Tab::Schematic), (crate::icons::COMPONENT, "placa", Tab::Board), (crate::icons::SIGMA, "simulação", Tab::Sim), (crate::icons::GRID_2X2, "motor", Tab::Motor), (crate::icons::SUN, "jogo", Tab::Game)];
+        let sel = tabs.iter().position(|t| t.2 == st.dev.tab).unwrap_or(0);
+        let items: Vec<(&str, &str)> = tabs.iter().map(|t| (t.0, t.1)).collect();
         ui.horizontal(|ui| {
-            ui.add_space(4.0);
-            for (t, label, glyph) in [(Tab::Code, "projeto", crate::icons::CODE), (Tab::Schematic, "esquema", crate::icons::ZAP), (Tab::Board, "placa", crate::icons::COMPONENT), (Tab::Sim, "simulação", crate::icons::SIGMA)] {
-                if crate::kit::chip(ui, Some(glyph), label, st.dev.tab == t, p).clicked() {
-                    st.dev.tab = t;
-                }
+            if let Some(i) = crate::kit::tabs(ui, &items, sel, p) {
+                st.dev.tab = tabs[i].2;
             }
             if let Some(s) = &st.dev.status {
-                ui.add_space(10.0);
-                ui.label(egui::RichText::new(s).size(11.0).color(p.muted));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(egui::RichText::new(s).size(11.0).color(p.faint));
+                });
             }
         });
         crate::kit::hairline(ui, p);
+        ui.add_space(4.0);
         match st.dev.tab {
             Tab::Code => self.dev_code(st, ui),
             Tab::Schematic => self.dev_schematic(st, ui, &root),
             Tab::Board => self.dev_board(st, ui, &root),
             Tab::Sim => self.dev_sim(st, ui),
+            Tab::Motor => self.dev_motor(st, ui),
+            Tab::Game => self.dev_game(st, ui, &root),
         }
         true
     }
@@ -1130,6 +1175,142 @@ impl App {
         });
     }
 
+    fn dev_motor(&mut self, st: &mut Studio, ui: &mut egui::Ui) {
+        let p = self.palette;
+        if st.dev.motor.tx.is_none() {
+            let root = self.vault.as_ref().map(|v| v.root.clone());
+            let found = st.dev.motor.model.clone().or_else(|| root.and_then(|r| find_model(&r)));
+            if let Some(m) = found {
+                start_motor(&mut st.dev.motor, m);
+            }
+        }
+        let mut frame = None;
+        if let Some(rx) = &st.dev.motor.rx {
+            while let Ok(msg) = rx.try_recv() {
+                match msg {
+                    MotorMsg::Frame(w, h, px) => frame = Some((w, h, px)),
+                    MotorMsg::Status(s) => st.dev.motor.status = s,
+                }
+            }
+        }
+        if let Some((w, h, px)) = frame {
+            let img = egui::ColorImage::from_rgba_unmultiplied([w, h], &px);
+            st.dev.motor.tex = Some(ui.ctx().load_texture("motor-preview", img, egui::TextureOptions::LINEAR));
+        }
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("motor").font(crate::kit::medium(13.0)).color(p.text));
+            ui.label(egui::RichText::new("fluidos estáveis, volume e rasterizador — tudo em CPU").size(11.0).color(p.faint));
+        });
+        ui.add_space(6.0);
+        let mut cmd: Option<MotorCmd> = None;
+        let mut open_model = false;
+        let names: Vec<String> = st.dev.motor_scene_names();
+        ui.horizontal(|ui| {
+            if crate::kit::button(ui, Some(crate::icons::FOLDER_OPEN), "abrir .glb", p).clicked() {
+                open_model = true;
+            }
+            egui::ComboBox::from_id_salt("motor-scene").width(170.0)
+                .selected_text(names.get(st.dev.motor.scene).cloned().unwrap_or_default())
+                .show_ui(ui, |ui| {
+                    for (i, n) in names.iter().enumerate() {
+                        if ui.selectable_label(st.dev.motor.scene == i, n).clicked() {
+                            st.dev.motor.scene = i;
+                            cmd = Some(MotorCmd::Scene(i));
+                        }
+                    }
+                });
+            let label = if st.dev.motor.playing { "pausar" } else { "tocar" };
+            if crate::kit::button(ui, Some(crate::icons::PLAY), label, p).clicked() {
+                st.dev.motor.playing = !st.dev.motor.playing;
+                cmd = Some(MotorCmd::Play(st.dev.motor.playing));
+            }
+            if crate::kit::primary(ui, "exportar filme", p).clicked() {
+                if let Some(path) = rfd::FileDialog::new().set_file_name("andromeda-motor.mp4").add_filter("mp4", &["mp4"]).save_file() {
+                    cmd = Some(MotorCmd::Export(path));
+                }
+            }
+        });
+        if open_model {
+            if let Some(path) = rfd::FileDialog::new().add_filter("glTF", &["glb"]).pick_file() {
+                st.dev.motor.model = Some(path.clone());
+                start_motor(&mut st.dev.motor, path);
+            }
+        }
+        if let Some(c) = cmd {
+            if let Some(tx) = &st.dev.motor.tx { let _ = tx.send(c); }
+        }
+        if !st.dev.motor.status.is_empty() {
+            ui.label(egui::RichText::new(&st.dev.motor.status).size(11.0).color(p.faint));
+        }
+        ui.add_space(4.0);
+        crate::kit::hairline(ui, p);
+        ui.add_space(4.0);
+        let avail = ui.available_size();
+        let (rect, _) = ui.allocate_exact_size(avail, egui::Sense::hover());
+        ui.painter().rect_filled(rect, 0.0, egui::Color32::from_rgb(0x10, 0x11, 0x14));
+        if let Some(tex) = &st.dev.motor.tex {
+            let s = tex.size_vec2();
+            let scale = (rect.width() / s.x).min(rect.height() / s.y);
+            let size = egui::vec2(s.x * scale, s.y * scale);
+            let dst = egui::Rect::from_center_size(rect.center(), size);
+            ui.painter().image(tex.id(), dst, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), egui::Color32::WHITE);
+            ui.painter().rect_stroke(dst, 0.0, egui::Stroke::new(1.0_f32, p.border), egui::StrokeKind::Outside);
+        } else {
+            ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, "abra um .glb para a simulação", egui::FontId::proportional(13.0), p.faint);
+        }
+    }
+
+    /// The game tool: a sprite light that ends as a PNG, a normal map and a
+    /// shader the project can paste into its renderer.
+    fn dev_game(&mut self, st: &mut Studio, ui: &mut egui::Ui, root: &std::path::Path) {
+        let p = self.palette;
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.label(crate::kit::icon(crate::icons::SUN, 15.0).color(p.muted));
+            ui.label(egui::RichText::new("jogo · luz de sprite").font(crate::kit::medium(13.0)).color(p.text));
+            ui.label(egui::RichText::new("rim light, normal map e shader para o jogo").size(11.0).color(p.faint));
+        });
+        ui.add_space(6.0);
+        let full = ui.available_rect_before_wrap();
+        let left_w = (full.width() * 0.42).clamp(340.0, 440.0);
+        let left = egui::Rect::from_min_max(full.min, egui::pos2(full.min.x + left_w, full.max.y));
+        let right = egui::Rect::from_min_max(egui::pos2(left.max.x + 10.0, full.min.y), full.max);
+        ui.painter().vline(left.max.x + 4.0, full.y_range(), egui::Stroke::new(1.0_f32, p.border));
+        ui.scope_builder(egui::UiBuilder::new().max_rect(left), |ui| {
+            ui.set_max_width(left_w - 4.0);
+            egui::ScrollArea::vertical().id_salt("game-light").auto_shrink([false, false]).show(ui, |ui| {
+                st.dev.light.ui(ui, p, root, crate::studios::light::Purpose::Game);
+            });
+        });
+        ui.scope_builder(egui::UiBuilder::new().max_rect(right), |ui| {
+            ui.set_max_width(right.width());
+            egui::ScrollArea::vertical().id_salt("game-shader").auto_shrink([false, false]).show(ui, |ui| {
+                crate::kit::section(ui, "o shader", p);
+                ui.horizontal_wrapped(|ui| {
+                    if crate::kit::button(ui, Some(crate::icons::COPY), "copiar GLSL", p).clicked() {
+                        ui.ctx().copy_text(techne_core::sprite_light::shader_glsl());
+                        st.dev.status = Some("shader copiado".into());
+                    }
+                    if crate::kit::button(ui, Some(crate::icons::SAVE), "salvar em Modelos", p).clicked() {
+                        let dir = root.join("Modelos");
+                        let _ = std::fs::create_dir_all(&dir);
+                        match std::fs::write(dir.join("rim-light.glsl"), techne_core::sprite_light::shader_glsl()) {
+                            Ok(()) => st.dev.status = Some("Modelos/rim-light.glsl".into()),
+                            Err(e) => st.dev.status = Some(e.to_string()),
+                        }
+                    }
+                });
+                let shader = techne_core::sprite_light::shader_glsl();
+                ui.add_space(4.0);
+                let mut view = shader.clone();
+                ui.add(egui::TextEdit::multiline(&mut view).code_editor().interactive(false).desired_width(f32::INFINITY).desired_rows(18));
+                crate::kit::section(ui, "como usar", p);
+                ui.label(egui::RichText::new("1. O PNG do sprite sai com alfa; o normal map gerado usa OpenGL (verde para cima).\n2. No shader, u_light é a direção da luz em xy; u_behind é max(0, -light.z).\n3. Um normal map DirectX precisa de u_flip_green = true (ou da opção no painel).\n4. O mesmo efeito aparece no cinema, no inspector da camada, como rim light.").size(10.5).color(p.muted));
+            });
+        });
+    }
+
     fn dev_sim(&mut self, st: &mut Studio, ui: &mut egui::Ui) {
         let p = self.palette;
         ui.add_space(6.0);
@@ -1245,4 +1426,77 @@ mod tests {
         assert_eq!(dev.pcb.footprints.len(), dev.schematic.comps.len());
         assert!(dev.pcb.pad_worlds().iter().any(|(_, _, p, _)| p.net == "GND"));
     }
+}
+
+impl Dev {
+    pub fn motor_scene_names(&self) -> Vec<String> {
+        techne_core::engine::default_scenes().iter().map(|s| s.look.label.clone()).collect()
+    }
+}
+
+fn find_model(root: &Path) -> Option<PathBuf> {
+    let candidates = [
+        root.join("../arte/andromeda/modelos/Andromeda_Kid.glb"),
+        PathBuf::from("/Users/omena/Documents/Lady of Steel/arte/andromeda/modelos/Andromeda_Kid.glb"),
+    ];
+    candidates.into_iter().find(|p| p.exists())
+}
+
+/// The worker owns the engine: the UI never blocks on a frame.
+fn start_motor(motor: &mut Motor, model: PathBuf) {
+    let (cmd_tx, cmd_rx) = mpsc::channel::<MotorCmd>();
+    let (msg_tx, msg_rx) = mpsc::channel::<MotorMsg>();
+    motor.tx = Some(cmd_tx);
+    motor.rx = Some(msg_rx);
+    motor.model = Some(model.clone());
+    motor.status = "carregando…".into();
+    let (w, h) = motor.size;
+    std::thread::spawn(move || {
+        let mut engine = techne_core::engine::Engine::new(techne_core::engine::load_glb(&model));
+        let mut playing = true;
+        let mut last = std::time::Instant::now();
+        loop {
+            while let Ok(c) = cmd_rx.try_recv() {
+                match c {
+                    MotorCmd::Scene(i) => engine.set_scene(i),
+                    MotorCmd::Play(b) => playing = b,
+                    MotorCmd::Shot => {}
+                    MotorCmd::Export(path) => {
+                        let _ = msg_tx.send(MotorMsg::Status("exportando o filme…".into()));
+                        let dir = std::env::temp_dir().join("techne-motor-film");
+                        let _ = std::fs::remove_dir_all(&dir);
+                        let mut fresh = techne_core::engine::Engine::new(techne_core::engine::load_glb(&model));
+                        let done = techne_core::engine::film::render_film(&mut fresh, &dir, 1280, 720, 0, usize::MAX, |_, _| {});
+                        let status = match done {
+                            Ok(_) => {
+                                let out = path.to_string_lossy().to_string();
+                                let st = std::process::Command::new("ffmpeg")
+                                    .args(["-y", "-v", "error", "-framerate", "30", "-i"])
+                                    .arg(dir.join("%05d.ppm"))
+                                    .args(["-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "19", "-movflags", "+faststart", &out])
+                                    .status();
+                                match st {
+                                    Ok(s) if s.success() => format!("filme em {out}"),
+                                    _ => "o ffmpeg falhou (instale com brew install ffmpeg)".to_string(),
+                                }
+                            }
+                            Err(e) => format!("erro ao renderizar: {e}"),
+                        };
+                        let _ = msg_tx.send(MotorMsg::Status(status));
+                    }
+                }
+            }
+            let now = std::time::Instant::now();
+            let dt = now.duration_since(last).as_secs_f32().min(0.2);
+            last = now;
+            if playing {
+                engine.update(dt);
+            }
+            let f = engine.frame(w, h, &techne_core::engine::Compose { split: true, labels: true, exposure: 1.0 });
+            if msg_tx.send(MotorMsg::Frame(w, h, f.rgba)).is_err() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(30));
+        }
+    });
 }

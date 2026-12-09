@@ -54,6 +54,8 @@ SOFTWARE.
 
 The built-in Dataview, Templater and Calendar tools (`core/src/dataview/`, `core/src/script/`, `core/src/calendar.rs`, `src/dv.rs`, `src/templater.rs`, `src/daily.rs`) reimplement the query language, script APIs and behaviour of the Dataview (https://github.com/blacksmithgu/obsidian-dataview), Templater (https://github.com/SilentVoid13/Templater) and Calendar (https://github.com/liamcain/obsidian-calendar-plugin) plugins for Obsidian, all distributed under the MIT License, so that notes written for them keep working. No code from those projects is included.
 
+The audio plugin host (`core/src/daw/plugin.rs`) uses the truce-rack crates (https://github.com/truce-audio/truce-rack, MIT OR Apache-2.0) for VST3 and Audio Unit discovery/processing. The VST3 bindings come from the `vst3` crate (MIT OR Apache-2.0). No Steinberg SDK code is vendored. Audio Unit access uses the `objc2` bindings (MIT OR Apache-2.0).
+
 The script engine embeds QuickJS (https://bellard.org/quickjs/, MIT License, Copyright (c) 2017-2021 Fabrice Bellard and Charlie Gordon) through the rquickjs crate (MIT License).
 
 ## Portuguese hyphenation patterns

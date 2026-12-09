@@ -14,7 +14,19 @@ pub fn load_app_config() -> Value {
     fs::read_to_string(app_config_path()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_else(|| json!({ "vaults": {} }))
 }
 
+/// A vault under a temporary folder (test and screenshot harnesses) is not
+/// the user's: it is never remembered and never offered.
+fn scratch(path: &Path) -> bool {
+    let t = std::env::temp_dir();
+    [t.as_path(), Path::new("/private/tmp"), Path::new("/tmp"), Path::new("/private/var/folders"), Path::new("/var/folders")]
+        .iter()
+        .any(|d| path.starts_with(d))
+}
+
 pub fn remember_vault(path: &Path) {
+    if scratch(path) {
+        return;
+    }
     let mut cfg = load_app_config();
     let p = path.to_string_lossy().to_string();
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
@@ -31,7 +43,7 @@ pub fn remember_vault(path: &Path) {
 }
 
 pub fn last_vault() -> Option<PathBuf> {
-    load_app_config()["last"].as_str().map(PathBuf::from).filter(|p| p.is_dir())
+    load_app_config()["last"].as_str().map(PathBuf::from).filter(|p| p.is_dir() && !scratch(p))
 }
 
 /// Obsidian's own list of vaults (`obsidian.json`), where the system keeps it.
@@ -65,7 +77,7 @@ pub fn known_vaults() -> Vec<PathBuf> {
     v.extend(obsidian_vaults());
     v.sort_by_key(|x| std::cmp::Reverse(x.0));
     let mut seen = std::collections::HashSet::new();
-    v.into_iter().map(|x| x.1).filter(|p| p.is_dir() && seen.insert(p.clone())).collect()
+    v.into_iter().map(|x| x.1).filter(|p| p.is_dir() && !scratch(p) && seen.insert(p.clone())).collect()
 }
 
 /// One `.obsidian` folder.

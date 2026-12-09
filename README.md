@@ -9,19 +9,26 @@ O ateliet é o lugar onde as coisas são pensadas. O techne é onde elas são fe
 | estúdio | o ofício | o que já funciona |
 | --- | --- | --- |
 | **literature** | livros, fanfics, roteiros, quadrinhos | estante do Scriptorium, manuscrito em capítulos, personagens, enredo, mundo, mapas, capa, diagramação, PDF, trilha |
-| **visual** | desenhos, mangá, storyboard, design, 3D, têxtil | biblioteca de imagens, editor de storyboard e animática, quadro Excalidraw, retícula e bordas rasgadas (galeria de filtros de impressão), modelagem 3D com o Forma + LLM (`.forma` → `.glb`), malha manual inspirada no edit mode do Blender (extrudar, inset, subdividir, OBJ), **renda procedural 3D** (Chantilly, guipure, Alençon, Cluny, crochê, eyelet e point d'esprit sobre pano com dobras; SVG/OBJ/PNG/JSON) |
-| **cinema** | edição de vídeo, montagem, motion design | compositor de camadas com texto, sólido, forma, imagem e vídeo; transform, opacidade, keyframes, blend e efeitos (blur, glow, sombra, rim light, retícula e bordas rasgadas); importa `.ecproj` do EffectCraft; prévia e MP4 pelo ffmpeg |
-| **audio** | trilha, edição, gravação, dublagem, beatmaking | biblioteca de áudio, forma de onda com seleção arrastável, corte com fades e ganho, gravação pelo microfone, sequenciador de 4 trilhas × 16 passos |
-| **dev** | programação, engenharia elétrica, jogos, PCB, simulações | esquema com componentes, fios e netlist; placa com pegadas, pads, trilhas, vias, ratsnest e DRC; exportação KiCad, Gerber e SVG; projeto com execução de comandos; simulador DC |
+| **visual** | desenhos, mangá, storyboard, design, 3D, têxtil | **dois modos**: **pintura**, a mesa do Clip Studio Paint sobre o motor de `.storyboard` (páginas, pincéis, camadas, referências, animática, `.clip`/PSD), e **modelagem**, a arquitetura do Blender reescrita em Rust (data-blocks, BMesh, depsgraph, catmull-clark/espelho/matriz/espessura/chanfro, viewport por software, `.tmodel`/OBJ/STL, **personagem low-poly** com cabeça, cabelo e portão de malha); **materiais** (biblioteca do Pinterest no cofre) e **renda procedural** (Chantilly, guipure, Alençon, Cluny, crochê, eyelet, point d'esprit) atravessam os dois modos; retícula e bordas rasgadas |
+| **cinema** | edição de vídeo, montagem, motion design | compositor de camadas com texto, sólido, forma, imagem e vídeo; transform, opacidade, keyframes, blend e efeitos (blur, glow, sombra, rim light, retícula e bordas rasgadas); **luz** (sprite light, sombra, normal map OpenGL/DirectX, aplicada à camada); **curvas de animação com resposta elástica (EaseIt)**, **alinhar e distribuir camadas (AlignIt)**, **presets de movimento (QuickIt)** e **marcadores de batida (BeatIt, BPM manual)**; importa `.ecproj` do EffectCraft; prévia e MP4 pelo ffmpeg |
+| **audio** | trilha, arranjo, mixagem, gravação, dublagem, beatmaking | sessão com faixas e clipes não destrutivos, leitura exata de WAV/RF64/AIFF (float 32, 24-bit), cache de forma de onda, arranjo com snap/fades/marcadores/loop, mixer com ganho/pan, export de mix e stems, **inserts VST3/AU e faixa de instrumento MIDI** (com o FL Studio como AU), importação de pasta de stems com tempo e seções, gravação e sequenciador 4×16 |
+| **dev** | programação, engenharia elétrica, jogos, PCB, simulações | esquema com componentes, fios e netlist; placa com pegadas, pads, trilhas, vias, ratsnest e DRC; exportação KiCad, Gerber e SVG; projeto com execução de comandos; simulador DC; **motor 3D próprio** (fluidos estáveis, volume e rasterizador em CPU, com filme em MP4); **jogo** (luz de sprite, normal map e shader GLSL para o jogo) |
+
+Plugins: [docs/PLUGINS.md](docs/PLUGINS.md).
+
+A fundo do estúdio de áudio — o que foi estudado no Reaper e no FL Studio, a leitura de WAV/RF64/AIFF e a engine de render — está em [docs/AUDIO.md](docs/AUDIO.md).
 
 ## baixar da internet
 
 O cinema (e o audio) têm **baixar da internet**: YouTube, Instagram, X/Twitter,
-TikTok, Vimeo e qualquer site que o `yt-dlp` entenda. O arquivo entra em
-`Filmes/Baixados` ou `Áudio/Baixados`, com vídeo em MP4 ou áudio em MP3. O
-histórico fica em `.obsidian/techne/downloads.json`. O techne não baixa por
-conta própria: ele usa o `yt-dlp` instalado (`brew install yt-dlp`), que é
-atualizado separadamente.
+TikTok, Vimeo e qualquer site que o `yt-dlp` entenda. O destino começa em
+`Filmes/Baixados` ou `Áudio/Baixados` no cofre, mas o diálogo mostra o caminho
+completo e deixa trocar a pasta: pode ser qualquer pasta do computador (o campo
+aceita um caminho absoluto ou `~/…`). A escolha fica guardada por cofre em
+`.obsidian/techne/download-folder.txt`. O histórico fica em
+`.obsidian/techne/downloads.json`. O techne não baixa por conta própria: ele
+usa o `yt-dlp` instalado (`brew install yt-dlp`), que é atualizado
+separadamente.
 
 ## a obra
 
@@ -47,9 +54,9 @@ mídia compartilhada. A regra completa está em [docs/FORMATOS.md](docs/FORMATOS
 
 O techne abre no hub, só com os cinco estúdios. `--studio=literature|visual|cinema|audio|dev` abre um estúdio. As notas ficam no ateliet; os dois apps compartilham o mesmo cofre e podem rodar ao mesmo tempo (o botão **ateliet** do hub e o **abrir no ateliet** do literature abrem o outro app).
 
-A interface segue a estrutura dos programas de referência — o compositor do EffectCraft no cinema, o fluxo esquema → placa do KiCad no dev, o edit mode do Blender na malha — mas com o cromo do ateliet: menus de texto, rails mudos, versalete e fios de cabelo. O módulo comum é `src/studios/chrome.rs`.
+A interface segue a estrutura dos programas de referência — a mesa do Clip Studio Paint na pintura, a dualidade objeto/editar do Blender na modelagem, o compositor do EffectCraft no cinema, o fluxo esquema → placa do KiCad no dev — mas com o cromo do ateliet: menus de texto, rails mudos, versalete e fios de cabelo. O módulo comum é `src/studios/chrome.rs`.
 
-A arquitetura e os testes de cada estúdio estão em [docs/ESTUDOS.md](docs/ESTUDOS.md); os formatos nativos e a tabela de importação/exportação estão em [docs/FORMATOS.md](docs/FORMATOS.md). A pesquisa sobre renda e o manual da ferramenta estão em [docs/RENDA.md](docs/RENDA.md).
+A arquitetura e os testes de cada estúdio estão em [docs/ESTUDOS.md](docs/ESTUDOS.md); a análise do Blender e a reescrita em Rust estão em [docs/MODELAGEM.md](docs/MODELAGEM.md); o método do personagem low-poly e a engine estão em [docs/LOWPOLY.md](docs/LOWPOLY.md); os formatos nativos e a tabela de importação/exportação estão em [docs/FORMATOS.md](docs/FORMATOS.md). A pesquisa sobre renda e o manual da ferramenta estão em [docs/RENDA.md](docs/RENDA.md).
 
 ## a marca
 

@@ -8,9 +8,20 @@ use crate::kit;
 use crate::theme::Palette;
 use eframe::egui::{self, Color32, Response, Sense, Ui};
 
-/// A text menu of the top line ("arquivo", "camada", "ver").
+/// A text menu of the top line ("arquivo", "camada", "ver"). Frameless, like
+/// the menu bar of a drawing program: the words alone, with a soft hover.
 pub fn menu(ui: &mut Ui, label: &str, p: Palette, content: impl FnOnce(&mut Ui)) {
-    ui.menu_button(egui::RichText::new(label).size(11.5).color(p.muted), content);
+    ui.scope(|ui| {
+        let w = &mut ui.style_mut().visuals.widgets;
+        for s in [&mut w.inactive, &mut w.hovered, &mut w.active, &mut w.open] {
+            s.bg_stroke = egui::Stroke::NONE;
+        }
+        w.inactive.weak_bg_fill = Color32::TRANSPARENT;
+        w.hovered.weak_bg_fill = p.bg_hover;
+        w.active.weak_bg_fill = p.bg_active;
+        w.open.weak_bg_fill = p.bg_hover;
+        ui.menu_button(egui::RichText::new(label).size(11.5).color(p.muted), content);
+    });
 }
 
 /// A vertical strip of tools, the KiCad/Blender rail. Returns the clicked one.

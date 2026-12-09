@@ -7,9 +7,9 @@ Os dois apps compartilham o mesmo cofre e podem ficar abertos ao mesmo tempo.
 ```
 techne (hub)
 ├── literature studio   livros, fanfics, roteiros
-├── visual studio       imagens, storyboard, 3D e malha manual
-├── cinema studio       composição, keyframes, motion, MP4
-├── audio studio        trilha, corte, gravação, beat
+├── visual studio       pintura (Clip Studio) e modelagem 3D (Blender)
+├── cinema studio       composição, keyframes, motion, luz, MP4
+├── audio studio        arranjo, mixer, corte, gravação, beat
 ├── dev studio          esquema, placa, código, simulação
 └── obras               o pipeline que junta os cinco
 ```
@@ -19,12 +19,12 @@ techne (hub)
 | | |
 | --- | --- |
 | ![O hub](screenshots/techne.png) | ![Uma obra](screenshots/obra.png) |
-| ![Literature](screenshots/literature.png) | ![Visual](screenshots/visual.png) |
+| ![Literature](screenshots/literature.png) | ![Pintura](screenshots/visual.png) |
 | ![Cinema](screenshots/cinema.png) | ![Cinema: .ecproj](screenshots/cinema-ecproj.png) |
-| ![Modelagem 3D](screenshots/modelagem-3d.png) | ![Malha manual](screenshots/malha.png) |
-| ![Audio](screenshots/audio.png) | ![Luz de sprite](screenshots/luz-de-sprite.png) |
-| ![Dev: esquema](screenshots/dev-esquema.png) | ![Dev: placa](screenshots/dev-placa.png) |
-| ![Baixar da internet](screenshots/download.png) | |
+| ![Modelagem 3D](screenshots/modelagem-3d.png) | ![Materiais](screenshots/materiais.png) |
+| ![Audio](screenshots/audio-arranjo.png) | ![Cinema: luz](screenshots/cinema-luz.png) |
+| ![Dev: jogo](screenshots/dev-jogo.png) | ![Dev: esquema](screenshots/dev-esquema.png) |
+| ![Dev: placa](screenshots/dev-placa.png) | ![Baixar da internet](screenshots/download.png) |
 
 ## O cromo dos estúdios
 
@@ -34,15 +34,28 @@ projeto e as camadas à esquerda, o visualizador com zoom e área segura ao
 centro, o inspetor de efeitos à direita e a timeline embaixo — a disposição do
 EffectCraft. O dev tem as abas de camada (F.Cu, B.Cu, F.SilkS, Edge.Cuts), a
 rail de ferramentas, o painel **aparência** com camadas e sobreposições e a
-barra de status com coordenadas — a disposição do KiCad. A malha manual tem o
-seletor de modo, a rail de ferramentas, o painel item/vista e o rodapé — a
-disposição do Blender.
+barra de status com coordenadas — a disposição do KiCad. A modelagem tem o
+seletor objeto/editar, a rail de ferramentas, o painel item/vista e o rodapé —
+a disposição do Blender; a pintura tem páginas, rail, cor/camadas e a tira de
+quadros — a disposição do Clip Studio Paint.
 
 A voz continua a do ateliet: títulos em Playfair, rótulos em versalete
 espaçado, fios de cabelo em vez de barras cheias, ícones mudos e nenhum
 cinza-azulado de IDE. `src/studios/chrome.rs` guarda essa linguagem comum
 (menu, rail, cabeçalho de painel, olho de camada, swatch e barra de status);
 os estúdios só dizem o que querem em cada lugar.
+
+## O motor do dev
+
+A aba **motor** do estúdio dev é uma engine 3D própria, o crate `motor`: lê um
+`.glb`, anima o esqueleto, rasteriza o personagem com sombra e atravessa um
+volume de fluidos estáveis (Stam) raymarchado. Roda em CPU, sem GPU e sem
+janela, então o mesmo código desenha a prévia e exporta o filme. O visualizador
+roda numa linha de execução própria; a interface só sobe o último quadro.
+
+`cargo run -p motor --release --example film -- modelo.glb /tmp/filme` escreve
+a sequência em PPM para o ffmpeg montar o MP4; o botão **exportar filme** da aba
+faz o mesmo caminho. A arquitetura e as convenções estão em `motor/README.md`.
 
 ## Baixar vídeos e áudio
 
@@ -55,23 +68,38 @@ sites: usa o extrator que já é mantido fora dele.
 
 ## Rasterizador (tinyrenderer)
 
-`core/src/raster.rs` é um rasterizador de software em Rust, inspirado no curso
-`ssloy/tinyrenderer`: transformação de visão, projeção perspectiva, clipping
-do plano próximo, preenchimento por coordenadas baricêntricas, z-buffer,
-normais por vértice e luz direcional. Ele desenha a malha manual do visual
-studio, com grade, eixos, wireframe e faces selecionadas. A câmera orbital e o
-picking continuam no `egui`; o quadro vem do rasterizador. Sem GPU e sem
-dependência de renderer externo.
+`core/src/model/render.rs` é o rasterizador de software da modelagem:
+transformação de visão, projeção perspectiva ou ortográfica, clipping do plano
+próximo, preenchimento baricêntrico com z-buffer (`1/z`), normais suaves por
+vértice, materiais por face, três luzes de estúdio e grade/eixos. A câmera
+orbital, o gizmo e o picking ficam no `egui`; o quadro vem do rasterizador.
+Sem GPU e sem renderer externo. O `core/src/raster.rs` continua sendo o
+rasterizador antigo usado pela renda e pela prévia do visual.
 
-## Luz de sprite
+## Luz de sprite: cinema e dev
 
 `core/src/sprite_light.rs` implementa a técnica do vídeo "rim lighting on 2D
 sprites in caveman terms": a luz só acende o rim quando está **atrás** do
 sprite (elevação negativa), o lado vem do dot product entre a direção do
 normal (normal map colorido R=x, G=y, B=z, ou gerado pela silhueta) e a luz, e
 o `flip` inverte o dot product. Uma sombra suave é projetada para o lado
-oposto. O resultado sai com transparência; o mesmo código vira o efeito **rim
-light** de qualquer camada do cinema e um shader GLSL exportável.
+oposto. O resultado sai com transparência.
+
+O bug que trocava os rims de cima e de baixo está corrigido: o normal map
+gerado pela silhueta é **OpenGL (verde para cima)**. O eixo y da imagem cresce
+para baixo, então o gradiente é convertido uma vez, em `normal_map`. Mapas
+DirectX (verde para baixo) têm a opção **normal DirectX** (`flip_green`), tanto
+no cinema quanto no dev.
+
+A ferramenta saiu do visual e vive onde o produto dela é usado:
+
+- **cinema → luz** (`Tab::Light`): o painel de luz de sprite; **aplicar à
+  camada** cria ou atualiza o efeito `rim light` da camada escolhida. É a luz
+  de motion design.
+- **dev → jogo** (`Tab::Game`): o mesmo painel como ferramenta de jogo —
+  exporta o PNG com alfa, o normal map e o shader GLSL, e mostra o shader e as
+  instruções (uniforms, `u_flip_green`, `u_behind`). O cinema usa o mesmo
+  efeito; o dev prepara o asset.
 
 ## Techne e ateliet ao mesmo tempo
 
@@ -92,8 +120,8 @@ mostra a contagem e as regras em [FORMATOS.md](FORMATOS.md).
 
 | no ateliet | no techne | código |
 | --- | --- | --- |
-| modo imagem | Visual → `estúdio` e `modo imagem` | `src/images_ui.rs`, `src/studios/visual.rs` |
-| modo storyboard | Visual → editor `.storyboard` | `src/board_ui.rs`, `core/src/board/` |
+| modo imagem | Visual → `materiais` (a biblioteca) | `src/images_ui.rs`, `src/studios/visual.rs` |
+| modo storyboard | Visual → `pintura` | `src/board_ui.rs`, `src/board_ui/studio.rs`, `core/src/board/` |
 | escrita de livro | Literature → estante, manuscrito, mundo, capa, diagramação… | `src/sc/`, `core/src/scriptorium/` |
 
 O motor é o mesmo: `.storyboard`, as notas `scriptorium: livro/capitulo`, as
@@ -107,6 +135,18 @@ coleções e o cofre.
   sólido, forma, imagem, vídeo, áudio);
 - `Transform` com posição, escala, rotação e âncora animáveis;
 - `Animated<T>` com chaves `hold`, `linear`, `easeIn`, `easeOut` e `easeInOut`;
+- **curvas** (`core/src/motion.rs`): cada chave pode carregar uma curva
+  cúbica puxável (os presets de `PRESETS`, de `linear` a `quique`) e uma
+  **resposta elástica** — a cauda que carrega a velocidade de chegada para
+  além da chave, nos modos `oscila`, `impacto`, `assenta` e `onda`. A curva
+  vive no `.tcinema`; o `.ecproj` recebe só o tipo de interpolação
+  (`Hold`/`Linear`/`Bezier`), então curvas puxadas e respostas ficam no
+  arquivo do techne;
+- **alinhamento** (`motion::aligned_center`, `distribute`, `spread`): a caixa
+  visual de cada camada (conteúdo × escala × âncora, com a extensão da
+  rotação) contra a composição ou contra a seleção, com margem e vão;
+- **batida** (`Comp::markers`): a régua recebe as marcas de um BPM com
+  deslocamento; o ímã encosta o playhead na marca mais próxima;
 - opacidade, blend (normal, add, screen, multiply, overlay) e efeitos blur,
   glow, sombra, rim light, **retícula** (padrão círculo, ponto ou linha, com
   tamanho, contraste e as cores de tinta e papel) e **bordas rasgadas**
@@ -121,39 +161,101 @@ coleções e o cofre.
 A UI (`src/studios/cinema.rs`) tem painel de projeto, camadas, preview no
 playhead, inspector de transform/opacidade/efeitos (inclusive **rim light**),
 timeline com chaveiros, botão **importar .ecproj**, exportação **.ecproj**,
-salvar/abrir **.tcinema** e o painel **baixar da internet**. O teste `o_ecproj_do_effectcraft_importa_texto_e_chaves`
+salvar/abrir **.tcinema** e o painel **baixar da internet**. O painel direito
+tem cinco abas: **camada** (o inspector), **curva** (EaseIt: a curva da chave
+escolhida, os presets, a resposta e copiar/colar/inverter), **alinhar**
+(AlignIt: a grade 3×3, alvo composição/seleção, margem, distribuir, empilhar,
+tamanho e espelho), **rápido** (QuickIt: aparecer, sumir, pipoca, deslizar,
+girar, cair, escalonar e limpar; abaixo, a **batida** com BPM, início,
+marcar/limpar e ímã) e **luz** (o rim light do estúdio dev como efeito da
+camada). Cmd-clique na lista escolhe várias camadas; clique num
+losango da timeline abre a chave na aba curva. O teste `o_ecproj_do_effectcraft_importa_texto_e_chaves`
 usa um projeto real do EffectCraft; `exporta_um_mp4_do_compositor` verifica o
 MP4 com ffprobe.
 
 Limite conhecido: o vídeo é decodificado por quadro; o compositor é para
 motion graphics e montagem curta, não para um NLE de horas.
 
-## Visual: Forma, LLM e malha manual
+## Visual: pintura e modelagem
 
-- **Forma** (`src/studios/visual.rs`): editor do DSL `.forma`, botão
-  **renderizar** que chama o CLI `forma eval --out .glb --render .png` e
-  mostra a prévia de quatro vistas. O `.glb` entra na obra.
-- **LLM** (`core/src/llm.rs`): qualquer endpoint OpenAI-compatible
-  (`/v1/chat/completions`, OpenAI, DeepSeek, Groq, Ollama local). O system
-  prompt pede um script Forma; o código extraído vai para o editor e é
-  renderizado. A chave fica em `.obsidian/techne/llm.json`; sem chave, só
-  endpoints locais.
+O visual tem **dois modos**, e as ferramentas que alimentam os dois ficam na
+barra do estúdio, não escondidas em abas:
+
+```
+pintura   modelagem              materiais   renda   retícula
+```
+
+### Pintura
+
+`src/board_ui/studio.rs` desenha o modo pintura com a arquitetura de informação
+do Clip Studio Paint: as **páginas** na coluna da esquerda, a **rail de
+ferramentas** ao lado do papel, a **barra de propriedades do pincel** em cima,
+a **cor** e as **camadas** à direita (com o seletor de cores e a paleta), as
+**referências** dobradas abaixo e a **linha do tempo** embaixo nas animáticas.
+O motor é o mesmo `.storyboard` de sempre — pincéis (lápis, caneta, pincel,
+marcador, borracha), tiles de 512 px, camadas com mescla, recorte e bloqueio,
+papel de cebola, desfazer e autosave. O editor clássico continua disponível
+para quem abre um `.storyboard` numa aba; `BoardEditor::paint_layout` escolhe
+o desenho.
+
+Novo: `.clip`/PSD entram como storyboard em camadas; a biblioteca de imagens
+(o que veio do Pinterest) entra na pintura pelo painel **materiais**; a renda
+entra como referência ou camada; a retícula continua a galeria de filtros.
+
+### Modelagem
+
+`core/src/model/` é a reescrita em Rust da arquitetura do Blender descrita em
+[MODELAGEM.md](MODELAGEM.md):
+
+- **`Main`** — data-blocks com ids estáveis: objetos, malhas, materiais,
+  coleções; objetos apontam para malhas e slots, como no Blender;
+- **`BMesh`** — a malha editável com tabela de arestas explícita e loops de
+  face; extrudar, inset, subdividir, corte em anel, juntar, preencher,
+  inverter e recalcular normais;
+- **modificadores** — Catmull-Clark, espelho, matriz, espessura e chanfro,
+  avaliados numa cópia (copy-on-write), com a malha original preservada;
+- **`render`** — rasterizador de software com câmera orbital, z-buffer,
+  normais suaves, materiais por face, grade, eixos, gizmo e picking por raio;
+- **RNA pequena** — `get_prop`/`set_prop` por caminho (`location/y`,
+  `scale/x`), para a UI e os operadores não dependerem de um `if` por campo;
+- **undo** — snapshot do `Main` antes de cada operador, como o memfile undo do
+  Blender em escala de modelo.
+
+A UI tem dois modos (objeto/editar), a seleção de vértice/aresta/face, o
+outliner, os painéis objeto/modificador/material/cena e o rodapé com
+contagens. O `.tmodel` é JSON legível; OBJ e STL saem com a pilha aplicada e o
+transform do mundo. O teste `o_tmodel_ida_e_volta_preserva_a_malha` cobre o
+formato.
+
+### Personagem low-poly
+
+O método do vídeo `j1Hxb3S3-Dc` ("semi realistic low poly characters", 4RW%)
+está em `core/src/character/` e no manual [LOWPOLY.md](LOWPOLY.md):
+
+- **`HeadSpec` + `head()`** — casco simétrico e fechado, 99,5% quads, com anéis
+  exatamente na linha dos olhos, base do nariz, boca e testa;
+- **`HairSpec` + `hair()`** — bob com abertura para o rosto e mechas cônicas
+  agrupadas, determinístico pela semente;
+- **`check`** — o portão: quads, manifold, bordas abertas, simetria, orçamento;
+- **`RefSheet`** — frente e perfil medidos em unidades de cabeça;
+- **`recipe`** — o método em 7 atos, com os tempos do vídeo e o equivalente no
+  techne.
+
+No app: `visual studio → modelagem → objeto → personagem low-poly` gera a
+cabeça, o cabelo e roda o portão. O CLI `techne-character` faz o mesmo fora do
+app (`demo`, `head`, `hair`, `check`, `sheet`, `recipe`). As fotos são medidas
+por `tools/lowpoly/reference.py` (MediaPipe FaceMesh), e o MCP `lowpoly` expõe
+tudo a um agente.
+
+### Materiais, renda e retícula
+
+- **Materiais**: a biblioteca do cofre, com busca por nome/pasta e miniaturas
+  em tamanho de cartão. Cada imagem pode ir para as referências, para o quadro
+  como camada, para o 3D como referência ou textura, ou para a retícula.
+- **Renda** (`core/src/lace.rs`): a mesma receita vira PNG com alfa (pintura)
+  ou malha com materiais por fio (3D). O `.obj` continua entrando na obra.
 - **Retícula** (`src/studios/print.rs` + `core/src/halftone.rs`): a galeria de
-  filtros de impressão. Uma imagem da biblioteca passa por uma pilha de
-  filtros — **retícula** (círculo, ponto ou linha; tamanho, contraste, cores de
-  tinta e papel) e **bordas rasgadas** (equilíbrio, suavidade, contraste e as
-  mesmas cores) — com prévia ao vivo. **aplicar e salvar** grava um PNG ao lado
-  da original e a biblioteca o encontra na próxima varredura. O botão de
-  retícula no visualizador abre a imagem direto na galeria.
-- **Malha manual** (`core/src/mesh.rs` + a aba `malha manual`): malha de
-  vértices e faces, cubo, importar/exportar OBJ, salvar/abrir `.tmodel`,
-  seleção de vértice/aresta/face, mover/girar/escalar, extrudar, inset e
-  subdividir, câmera orbital e o rasterizador de software (tinyrenderer).
-  É inspirada no edit mode/BMesh do Blender, mas é código original em Rust —
-  nenhum código GPL do Blender foi copiado.
-- **Luz de sprite** (aba `luz de sprite`): sprite, normal map opcional,
-  ângulo/elevação, largura/cor/intensidade do rim, sombra, exportação PNG,
-  normal map e shader GLSL.
+  filtros de impressão, agora aberta como ferramenta em qualquer modo.
 
 ## Visual: renda procedural
 
@@ -179,9 +281,16 @@ eyelet (que fura a malha do pano) e point d'esprit. A mesma receita e a mesma
 semente dão o mesmo resultado; `humanize` varia a colocação como uma peça feita
 à mão. O manual e a pesquisa estão em [RENDA.md](RENDA.md).
 
-A tela fica em `visual studio → renda` (`TECHNE_VISUAL_TAB=renda`), com viewport
-orbital, planta em milímetros, inspetor de fios/faces e botões de exportação. O
-produto entra na obra como **renda 3D** pelo `.obj` salvo em `Modelos/Renda/`.
+A tela abre como **ferramenta** em `visual studio → renda`
+(`TECHNE_VISUAL_TAB=renda`), com viewport orbital, planta em milímetros,
+inspetor de fios/faces e botões de exportação. De lá a mesma peça vira
+referência/camada na pintura ou malha no 3D. O
+modo **arte** carrega um desenho do personagem, assenta a renda num quadrilátero
+de quatro cantos (homografia, não escalonamento) e grava o composto em
+`Imagens/Renda/<nome>-renda.png` ou só a sobreposição transparente
+`<nome>-overlay.png`. A textura plana com alfa também sai em
+`Modelos/Renda/<slug>-textura.png` para decal/alpha no 3D. O produto entra na
+obra como **renda 3D** pelo `.obj` salvo em `Modelos/Renda/`.
 
 ## Dev: KiCad como referência
 
@@ -205,11 +314,16 @@ das ideias do KiCad, sem código do KiCad.
 
 ## Audio
 
-`core/src/audio.rs` tem duração (ffprobe + WAV), picos da forma de onda,
+`core/src/audio.rs` continua com duração, picos do editor antigo,
 `trim_cmd` (fades 8/20 ms e ganho), `record_cmd` (AVFoundation/DirectShow/
-PulseAudio) e `export_trim`. `src/studios/audio.rs` tem o player rodio, a
-seleção arrastável na forma de onda, a gravação e o sequenciador 4×16 com
-samples do cofre.
+PulseAudio) e `export_trim`. A engine nova está em `core/src/daw/`:
+`wav` (WAV/RF64/RIFX/AIFF, inclusive float 32 e 24-bit), `meta` (ffprobe),
+`peaks` (envelopes e cache `.tpk`), `session` (faixas, clipes, tempo,
+marcadores, snap), `midi` (tempo, compasso, marcadores, notas), `import`
+(pasta de stems → sessão) e `render` (mix sample-accurate, click, WAV e
+stems). A cadeia de inserts VST3/AU está em `plugin.rs` e `src/studios/audio/plugins_ui.rs`; o FL Studio e os limites dos plugins nativos estão em [PLUGINS.md](PLUGINS.md). `src/studios/audio.rs` tem o arranjo, o mixer, o inspetor, o player
+rodio, a biblioteca antiga, a gravação e o sequenciador 4×16. O estudo e os
+atalhos estão em [AUDIO.md](AUDIO.md).
 
 ## A obra
 
@@ -247,18 +361,20 @@ existe no cabeçalho de cada estúdio, **usar atual** em cada etapa da obra, e
 ## Dependências
 
 - **ffmpeg/ffprobe** para cinema, áudio e vídeo;
-- **forma** (CLI) para modelagem paramétrica/LLM; `TECHNE_FORMA` aponta outro;
 - **ateliet** para as notas; `ATELIET_BIN` aponta outro;
-- endpoint/chave de LLM para o modelo escrever Forma (opcional para o resto);
 - microfone para gravar áudio (permissão do sistema).
+- A modelagem é nativa (`core/src/model`), sem CLI externo. O Forma continua
+  como ferramenta legada de DSL/LLM para quem quiser um `.glb` paramétrico.
 
 ## Verificar
 
 ```sh
 cargo test -p techne_core
 cargo test --bin techne
-cargo test -p techne_core lace   # a renda procedural
-cargo run -p techne -- --studio=cinema
+cargo test -p techne_core lace          # a renda procedural
+cargo test -p techne_core model::       # BMesh, modificadores, cena, IO
+cargo test -p techne_core sprite_light:: # o rim light, incluindo o eixo y
+cargo run -p techne -- --studio=visual
 ```
 
 Os testes de ffmpeg/Forma se pulam com uma linha no stderr quando o programa

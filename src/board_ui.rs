@@ -24,6 +24,7 @@ mod refs;
 mod spread;
 #[cfg(test)]
 mod spread_tests;
+mod studio;
 mod timeline;
 mod tools;
 pub use pages::NewBoard;
@@ -39,6 +40,8 @@ pub enum Tool {
     Balloon,
     Fill,
     Lasso,
+    /// Lasso que transforma a região selecionada em renda.
+    Lace,
     Shape,
     Select,
     Move,
@@ -110,6 +113,9 @@ pub struct BoardEditor {
     fx: focus::FocusState,
     /// The view mirrored (a check of proportions, not a change).
     mirror: bool,
+    /// The Clip Studio-shaped layout used by visual → pintura. Standalone
+    /// storyboard tabs keep the classic layout.
+    pub paint_layout: bool,
 }
 
 impl BoardEditor {
@@ -182,6 +188,7 @@ impl BoardEditor {
             xo: export::ExportOpts::default(),
             fx: focus::FocusState::default(),
             mirror: false,
+            paint_layout: false,
         }
     }
 
@@ -832,6 +839,7 @@ impl BoardEditor {
                 (Tool::Brush(BrushKind::Eraser), icons::ERASER, "Borracha (E)"),
                 (Tool::Fill, icons::PAINT_BUCKET, "Balde (G)"),
                 (Tool::Lasso, icons::LASSO, "Laço de preenchimento (L) · Alt apaga"),
+                (Tool::Lace, icons::SPARKLES, "Renda (R): selecione a roupa com um laço e aplique o padrão"),
                 (Tool::Shape, icons::SHAPES, "Formas e setas de câmera (U) · Shift alinha, Alt desenha do centro"),
                 (Tool::Select, icons::SQUARE_DASHED, "Seleção (M) · Shift: quadrado ou círculo · Delete apaga · Ctrl+D tira"),
                 (Tool::Move, icons::MOVE, "Mover e escalar (V): arraste a seleção; os cantos escalam (Shift mantém a proporção); Enter aplica, Esc desfaz. Sem seleção, move a camada"),
@@ -1493,6 +1501,9 @@ impl BoardEditor {
                 toast = Some(e);
             }
             return toast;
+        }
+        if self.paint_layout {
+            return self.paint_studio(ui, p);
         }
         // The editor is a paper island: rounded, inset from the window, with
         // the wallpaper around it — the same surface language as the notes.

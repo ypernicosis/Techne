@@ -139,9 +139,21 @@ impl App {
                         });
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if crate::kit::icon_button(ui, crate::icons::SETTINGS, "configurações", app_settings(self), p).clicked() {
-                                self.settings_open = true;
+                                self.settings_open = !self.settings_open;
                             }
                             ui.add_space(2.0);
+                            let vault = self.vault.as_ref().map(|v| {
+                                (v.root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| v.root.display().to_string()), v.root.display().to_string())
+                            });
+                            if let Some((name, path)) = vault {
+                                if crate::kit::button(ui, Some(crate::icons::FOLDER_CLOSED), &format!("cofre · {name}"), p)
+                                    .on_hover_text(format!("Trocar de cofre\n{path}"))
+                                    .clicked()
+                                {
+                                    st.switch_vault = true;
+                                }
+                                ui.add_space(2.0);
+                            }
                             if crate::kit::button(ui, Some(crate::icons::DOWNLOAD), "baixar", p).on_hover_text("Baixar vídeo/áudio da internet para o cofre").clicked() {
                                 st.kind = Kind::Cinema;
                                 st.cinema.downloads.open_video();
@@ -335,7 +347,8 @@ impl App {
                         } else {
                             ui.painter().circle_filled(node, 4.5, p.accent_strong);
                         }
-                        ui.painter().text(egui::pos2(x + 18.0, line_y), egui::Align2::LEFT_CENTER, format!("{:02}", i + 1), egui::FontId::proportional(9.5), p.faint);
+                        // the number sits above the node, off the line
+                        ui.painter().text(egui::pos2(x + 6.0, line_y - 10.0), egui::Align2::CENTER_BOTTOM, format!("{:02}", i + 1), egui::FontId::proportional(9.5), p.faint);
                         ui.painter().text(egui::pos2(x, top + 36.0), egui::Align2::LEFT_CENTER, craft_icon(*craft), crate::kit::icon_font(13.0), p.muted);
                         ui.painter().text(egui::pos2(x + 20.0, top + 36.0), egui::Align2::LEFT_CENTER, craft.label(), crate::kit::medium(12.0), p.text);
                         ui.painter().text(egui::pos2(x, top + 54.0), egui::Align2::LEFT_CENTER, *role, egui::FontId::proportional(10.5), p.faint);
@@ -352,7 +365,7 @@ impl App {
                         }
                         let open = egui::Rect::from_min_size(egui::pos2(x, top + 110.0), egui::vec2(42.0, 20.0));
                         let rr = ui.interact(open, egui::Id::new(("pipe-open", craft.id())), Sense::click());
-                        ui.painter().text(open.left_center(), egui::Align2::LEFT_CENTER, "abrir", egui::FontId::proportional(10.5), if rr.hovered() { p.accent_strong } else { p.muted });
+                        ui.painter().text(open.left_center(), egui::Align2::LEFT_CENTER, "abrir", egui::FontId::proportional(10.5), if rr.hovered() { p.accent_strong } else { p.text });
                         if rr.hovered() {
                             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                         }

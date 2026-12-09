@@ -26,6 +26,10 @@ pub struct Settings {
     /// Invert the normal/light dot product (the "rim is flipped" fix).
     #[serde(default)]
     pub flip: bool,
+    /// Normal maps made for DirectX have green pointing down. The generated
+    /// map is OpenGL (green up); this flips a supplied map's green channel.
+    #[serde(default)]
+    pub flip_green: bool,
     #[serde(default)]
     pub shadow: bool,
     #[serde(default = "shadow_offset")]
@@ -45,7 +49,7 @@ fn shadow_opacity() -> f32 { 0.55 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { angle: 180.0, elevation: -25.0, rim_color: rim_color(), rim_width: rim_width(), intensity: 1.0, flip: false, shadow: true, shadow_offset: shadow_offset(), shadow_blur: shadow_blur(), shadow_opacity: shadow_opacity() }
+        Settings { angle: 180.0, elevation: -25.0, rim_color: rim_color(), rim_width: rim_width(), intensity: 1.0, flip: false, flip_green: false, shadow: true, shadow_offset: shadow_offset(), shadow_blur: shadow_blur(), shadow_opacity: shadow_opacity() }
     }
 }
 
@@ -158,7 +162,11 @@ pub fn normal_map(s: &Sprite) -> Sprite {
         for x in 0..w {
             let dx = at(x + 1, y) - at(x - 1, y);
             let dy = at(x, y + 1) - at(x, y - 1);
-            let n = normalize([-dx, -dy, 1.0]);
+            // Image y grows down; the normal map is OpenGL (green points up).
+            // The x gradient is negated because distance grows inward while
+            // the normal points outward; the y gradient is not, for the same
+            // reason once the axis is turned upright.
+            let n = normalize([-dx, dy, 1.0]);
             let i = ((y as u32 * w as u32 + x as u32) * 4) as usize;
             out.rgba[i] = ((n[0] * 0.5 + 0.5) * 255.0) as u8;
             out.rgba[i + 1] = ((n[1] * 0.5 + 0.5) * 255.0) as u8;
@@ -270,7 +278,8 @@ pub fn render(sprite: &Sprite, normal: Option<&Sprite>, s: &Settings) -> Sprite 
             // rim
             if dist[i] <= s.rim_width && behind > 0.001 {
                 let n = [normals.rgba[i * 4] as f32 / 127.5 - 1.0, normals.rgba[i * 4 + 1] as f32 / 127.5 - 1.0, normals.rgba[i * 4 + 2] as f32 / 127.5 - 1.0];
-                let mut d = n[0] * l[0] + n[1] * l[1];
+                let ny = if s.flip_green { -n[1] } else { n[1] };
+                let mut d = n[0] * l[0] + ny * l[1];
                 if s.flip { d = -d; }
                 if d > 0.0 {
                     let edge = (1.0 - dist[i] / s.rim_width.max(1.0)).clamp(0.0, 1.0);
@@ -300,11 +309,13 @@ uniform vec3 u_rim_color;
 uniform float u_rim_width;
 uniform float u_intensity;
 uniform bool u_flip;
+uniform bool u_flip_green; // DirectX normal maps: green points down
 varying vec2 v_uv;
 void main() {
     vec4 c = texture2D(u_sprite, v_uv);
     if (c.a < 0.01) discard;
     vec3 n = texture2D(u_normal, v_uv).rgb * 2.0 - 1.0;
+    if (u_flip_green) n.y = -n.y;
     float d = dot(n.xy, u_light);
     if (u_flip) d = -d;
     // distance to the alpha edge, approximated by the sprite alpha gradient
@@ -354,6 +365,40 @@ mod tests {
         let right = at(53, 32);
         assert!(left[2] > left[0] + 10, "left rim should be blue: {left:?}");
         assert!(right[2] <= right[0] + 10, "right should not be rim: {right:?}");
+    }
+
+    #[test]
+    fn a_luz_atras_e_em_cima_acende_a_borda_de_cima() {
+        // The normal map is built in image space (y down); the light is in
+        // scene space (y up). Getting that sign wrong lights the opposite
+        // vertical rim — the bug this test pins.
+        let s = circle();
+        let mut set = Settings::default();
+        set.angle = 90.0;
+        set.elevation = -30.0;
+        set.shadow = false;
+        set.rim_width = 10.0;
+        let out = render(&s, None, &set);
+        let at = |x: usize, y: usize| {
+            let i = (y * 64 + x) * 4;
+            [out.rgba[i], out.rgba[i + 1], out.rgba[i + 2]]
+        };
+        let top = at(32, 10);
+        let bottom = at(32, 53);
+        assert!(top[2] > top[0] + 10, "top rim should be blue: {top:?}");
+        assert!(bottom[2] <= bottom[0] + 10, "bottom should not be rim: {bottom:?}");
+    }
+
+    #[test]
+    fn o_normal_map_gerado_aponta_para_fora_em_y_up() {
+        let n = normal_map(&circle());
+        let at = |x: usize, y: usize| {
+            let i = (y * 64 + x) * 4;
+            (n.rgba[i + 1] as f32 / 255.0) * 2.0 - 1.0
+        };
+        // top edge points up (green > 0), bottom edge points down
+        assert!(at(32, 10) > 0.2, "top green: {}", at(32, 10));
+        assert!(at(32, 53) < -0.2, "bottom green: {}", at(32, 53));
     }
 
     #[test]

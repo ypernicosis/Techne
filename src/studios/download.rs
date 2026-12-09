@@ -1,6 +1,6 @@
 //! The download tool: YouTube, Instagram, X/Twitter, TikTok and anything
-//! yt-dlp understands, into the vault. Shared by the cinema, the audio studio
-//! and the techne hub.
+//! yt-dlp understands, into a folder of the vault or of the computer. Shared
+//! by the cinema, the audio studio and the techne hub.
 
 use crate::theme::Palette;
 use eframe::egui;
@@ -19,11 +19,13 @@ pub struct Downloads {
     pub busy: Option<Receiver<Result<(PathBuf, String), String>>>,
     pub recent: Vec<Record>,
     pub notice: Option<String>,
+    /// The folder saved in this vault was already read.
+    folder_loaded: bool,
 }
 
 impl Default for Downloads {
     fn default() -> Self {
-        Downloads { open: false, url: String::new(), mode: Mode::Video, quality: "1080".into(), playlist: false, folder: "Filmes/Baixados".into(), log: String::new(), busy: None, recent: Vec::new(), notice: None }
+        Downloads { open: false, url: String::new(), mode: Mode::Video, quality: "1080".into(), playlist: false, folder: "Filmes/Baixados".into(), log: String::new(), busy: None, recent: Vec::new(), notice: None, folder_loaded: false }
     }
 }
 
@@ -48,6 +50,7 @@ impl Downloads {
         if self.busy.is_some() {
             return;
         }
+        let _ = fetch::save_folder(root, &self.folder);
         let req = Request { url: self.url.clone(), mode: self.mode, quality: self.quality.clone(), playlist: self.playlist, folder: self.folder.clone() };
         let root = root.to_path_buf();
         let (tx, rx) = mpsc::channel();
@@ -92,6 +95,13 @@ impl Downloads {
         let done = self.poll(ctx, root);
         if !self.open {
             return done;
+        }
+        if !self.folder_loaded {
+            self.folder_loaded = true;
+            if let Some(f) = fetch::load_folder(root) {
+                self.folder = f;
+            }
+            self.recent = fetch::load_history(root);
         }
         let mut open = self.open;
         let mut start = false;
@@ -138,9 +148,23 @@ impl Downloads {
                 });
                 ui.horizontal(|ui| {
                     ui.label(egui::RichText::new("pasta").size(10.5).color(p.faint));
-                    ui.add(egui::TextEdit::singleline(&mut self.folder).desired_width(300.0));
-                    ui.label(egui::RichText::new("no cofre").size(10.0).color(p.faint));
+                    if ui.add(egui::TextEdit::singleline(&mut self.folder).desired_width(280.0)).changed() {
+                        let _ = fetch::save_folder(root, &self.folder);
+                    }
+                    if crate::kit::quiet(ui, Some(crate::icons::FOLDER_OPEN), "trocar…", p).on_hover_text("Escolher a pasta no computador").clicked() {
+                        let dir = fetch::resolve_dir(root, &self.folder);
+                        let mut picker = rfd::FileDialog::new();
+                        picker = picker.set_directory(if dir.is_dir() { dir.as_path() } else { root });
+                        if let Some(picked) = picker.pick_folder() {
+                            self.folder = picked.display().to_string();
+                            let _ = fetch::save_folder(root, &self.folder);
+                        }
+                    }
+                    let outside = Path::new(self.folder.trim()).is_absolute();
+                    ui.label(egui::RichText::new(if outside { "no computador" } else { "no cofre" }).size(10.0).color(p.faint));
                 });
+                let dest = fetch::resolve_dir(root, &self.folder);
+                ui.add(egui::Label::new(egui::RichText::new(dest.display().to_string()).size(9.5).color(p.faint)).truncate()).on_hover_text("O arquivo é salvo exatamente aqui");
                 if let Some(n) = &self.notice {
                     ui.add_space(4.0);
                     ui.label(egui::RichText::new(n).size(11.0).color(if n.contains("Baixado") { p.accent_strong } else { p.muted }));

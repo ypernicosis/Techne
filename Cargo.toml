@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "core"]
+members = [".", "core", "motor", "character-cli"]
 
 [package]
 name = "techne"
@@ -32,6 +32,7 @@ screenshot = ["eframe/__screenshot"]
 
 [dependencies]
 techne_core = { path = "core" }
+motor = { path = "motor" }
 # `clipboard` and `links` connect egui to the system (copy/paste, `http(s)`
 # in the browser); `persistence` saves the window geometry. They are part of
 # eframe's default set, which `default-features = false` would otherwise drop.

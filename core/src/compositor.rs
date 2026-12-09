@@ -8,6 +8,7 @@
 //! except the ffmpeg process that encodes the video.
 
 use ab_glyph::{Font, FontRef};
+use crate::motion::{Bounds, EaseCurve, Response};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use tiny_skia::{
@@ -62,6 +63,26 @@ pub struct Key<T> {
     pub value: T,
     #[serde(default)]
     pub interp: Interp,
+    /// A pulled curve or a named preset. `None` means the curve implied by
+    /// `interp`, so files written before the curve editor keep their easing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ease: Option<EaseCurve>,
+    /// The response tail launched when the animation arrives at this key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response: Option<Response>,
+}
+
+/// The curve a key eases its outgoing segment with.
+pub fn ease_of<T>(key: &Key<T>) -> EaseCurve {
+    if let Some(c) = key.ease {
+        return c;
+    }
+    match key.interp {
+        Interp::Hold | Interp::Linear => EaseCurve::LINEAR,
+        Interp::EaseIn => EaseCurve::Bezier { x1: 0.42, y1: 0.0, x2: 1.0, y2: 1.0 },
+        Interp::EaseOut => EaseCurve::Bezier { x1: 0.0, y1: 0.0, x2: 0.58, y2: 1.0 },
+        Interp::EaseInOut => EaseCurve::EASE_IN_OUT,
+    }
 }
 
 impl<T: Copy + Interpolate> Default for Animated<T>
@@ -89,18 +110,47 @@ impl<T: Copy + Interpolate> Animated<T> {
         if t <= self.keys[0].time {
             return self.keys[0].value;
         }
-        let last = self.keys.last().unwrap();
-        if t >= last.time {
-            return last.value;
-        }
         let i = self.keys.partition_point(|k| k.time <= t).saturating_sub(1);
         let a = &self.keys[i];
-        let b = &self.keys[(i + 1).min(self.keys.len() - 1)];
-        if a.interp == Interp::Hold || b.time <= a.time {
-            return a.value;
+        let base = match self.keys.get(i + 1) {
+            None => a.value,
+            Some(b) if a.interp == Interp::Hold || b.time <= a.time => a.value,
+            Some(b) => {
+                let u = ((t - a.time) / (b.time - a.time)) as f32;
+                let f = match a.ease {
+                    Some(c) => c.eval(u),
+                    // Before the curve editor, a key only had its interpolation;
+                    // these are kept exactly so old compositions do not move.
+                    None => a.interp.ease(u),
+                };
+                a.value.lerp(b.value, f)
+            }
+        };
+        // The response rides on top of the interpolation, launched by the
+        // velocity with which the animation arrived at this key.
+        match a.response {
+            Some(r) => {
+                let v = self.arrival_velocity(i);
+                let gain = (r.amount / 100.0) * r.wave((t - a.time) as f32);
+                base.add_scaled(v, gain)
+            }
+            None => base,
         }
-        let f = a.interp.ease(((t - a.time) / (b.time - a.time)) as f32);
-        a.value.lerp(b.value, f)
+    }
+
+    /// The derivative of the incoming segment at `key` — units per second.
+    fn arrival_velocity(&self, key: usize) -> T {
+        if key == 0 || key >= self.keys.len() {
+            return T::zero();
+        }
+        let prev = &self.keys[key - 1];
+        let a = &self.keys[key];
+        if a.time <= prev.time || prev.interp == Interp::Hold {
+            return T::zero();
+        }
+        const EPS: f32 = 1e-3;
+        let before = prev.value.lerp(a.value, prev.ease.map(|c| c.eval(1.0 - EPS)).unwrap_or_else(|| prev.interp.ease(1.0 - EPS)));
+        a.value.sub(before).scale(1.0 / EPS)
     }
 
     pub fn set(&mut self, time: f64, value: T, interp: Interp) {
@@ -108,7 +158,7 @@ impl<T: Copy + Interpolate> Animated<T> {
             k.value = value;
             k.interp = interp;
         } else {
-            self.keys.push(Key { time, value, interp });
+            self.keys.push(Key { time, value, interp, ease: None, response: None });
             self.keys.sort_by(|a, b| a.time.partial_cmp(&b.time).unwrap_or(std::cmp::Ordering::Equal));
         }
         self.value = value;
@@ -127,11 +177,27 @@ impl<T: Copy + Interpolate> Animated<T> {
 
 pub trait Interpolate: Copy {
     fn lerp(self, other: Self, t: f32) -> Self;
+    fn sub(self, other: Self) -> Self;
+    fn scale(self, k: f32) -> Self;
+    fn add_scaled(self, delta: Self, k: f32) -> Self;
+    fn zero() -> Self;
 }
 
 impl Interpolate for f32 {
     fn lerp(self, other: Self, t: f32) -> Self {
         self + (other - self) * t
+    }
+    fn sub(self, other: Self) -> Self {
+        self - other
+    }
+    fn scale(self, k: f32) -> Self {
+        self * k
+    }
+    fn add_scaled(self, delta: Self, k: f32) -> Self {
+        self + delta * k
+    }
+    fn zero() -> Self {
+        0.0
     }
 }
 
@@ -139,17 +205,53 @@ impl Interpolate for [f32; 2] {
     fn lerp(self, other: Self, t: f32) -> Self {
         [self[0] + (other[0] - self[0]) * t, self[1] + (other[1] - self[1]) * t]
     }
+    fn sub(self, other: Self) -> Self {
+        [self[0] - other[0], self[1] - other[1]]
+    }
+    fn scale(self, k: f32) -> Self {
+        [self[0] * k, self[1] * k]
+    }
+    fn add_scaled(self, delta: Self, k: f32) -> Self {
+        [self[0] + delta[0] * k, self[1] + delta[1] * k]
+    }
+    fn zero() -> Self {
+        [0.0; 2]
+    }
 }
 
 impl Interpolate for [f32; 3] {
     fn lerp(self, other: Self, t: f32) -> Self {
         [self[0] + (other[0] - self[0]) * t, self[1] + (other[1] - self[1]) * t, self[2] + (other[2] - self[2]) * t]
     }
+    fn sub(self, other: Self) -> Self {
+        [self[0] - other[0], self[1] - other[1], self[2] - other[2]]
+    }
+    fn scale(self, k: f32) -> Self {
+        [self[0] * k, self[1] * k, self[2] * k]
+    }
+    fn add_scaled(self, delta: Self, k: f32) -> Self {
+        [self[0] + delta[0] * k, self[1] + delta[1] * k, self[2] + delta[2] * k]
+    }
+    fn zero() -> Self {
+        [0.0; 3]
+    }
 }
 
 impl Interpolate for [f32; 4] {
     fn lerp(self, other: Self, t: f32) -> Self {
         [self[0] + (other[0] - self[0]) * t, self[1] + (other[1] - self[1]) * t, self[2] + (other[2] - self[2]) * t, self[3] + (other[3] - self[3]) * t]
+    }
+    fn sub(self, other: Self) -> Self {
+        [self[0] - other[0], self[1] - other[1], self[2] - other[2], self[3] - other[3]]
+    }
+    fn scale(self, k: f32) -> Self {
+        [self[0] * k, self[1] * k, self[2] * k, self[3] * k]
+    }
+    fn add_scaled(self, delta: Self, k: f32) -> Self {
+        [self[0] + delta[0] * k, self[1] + delta[1] * k, self[2] + delta[2] * k, self[3] + delta[3] * k]
+    }
+    fn zero() -> Self {
+        [0.0; 4]
     }
 }
 
@@ -420,6 +522,10 @@ pub struct Comp {
     /// One soundtrack, vault-relative or absolute.
     #[serde(default)]
     pub audio: String,
+    /// Beat guides in seconds. Techne keeps them; `.ecproj` does not carry
+    /// them back, so they live in the `.tcinema`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub markers: Vec<f64>,
     #[serde(default)]
     pub next_id: u64,
 }
@@ -436,13 +542,13 @@ fn black() -> [f32; 4] {
 
 impl Default for Comp {
     fn default() -> Self {
-        Comp { name: "composição".into(), width: 1080, height: 1920, fps: 30.0, duration: 5.0, background: black(), layers: Vec::new(), audio: String::new(), next_id: 1 }
+        Comp { name: "composição".into(), width: 1080, height: 1920, fps: 30.0, duration: 5.0, background: black(), layers: Vec::new(), audio: String::new(), markers: Vec::new(), next_id: 1 }
     }
 }
 
 impl Comp {
     pub fn new(name: &str, width: u32, height: u32, fps: f64, duration: f64) -> Comp {
-        Comp { name: name.into(), width: width.max(2), height: height.max(2), fps: fps.max(1.0), duration: duration.max(0.1), background: black(), layers: Vec::new(), audio: String::new(), next_id: 1 }
+        Comp { name: name.into(), width: width.max(2), height: height.max(2), fps: fps.max(1.0), duration: duration.max(0.1), background: black(), layers: Vec::new(), audio: String::new(), markers: Vec::new(), next_id: 1 }
     }
 
     pub fn add(&mut self, kind: LayerKind) -> usize {
@@ -561,7 +667,7 @@ fn anim2(v: Option<&serde_json::Value>) -> Animated<[f32; 2]> {
             let t = tick(k.get("time").unwrap_or(&serde_json::Value::Null));
             let vv = k.get("value").and_then(|x| x.get("v"));
             let val = vv.and_then(|x| x.as_array()).map(|arr| [arr.first().map(f32_of).unwrap_or(0.0), arr.get(1).map(f32_of).unwrap_or(0.0)]).unwrap_or(base);
-            a.keys.push(Key { time: t, value: val, interp: interp_of(k) });
+            a.keys.push(Key { time: t, value: val, interp: interp_of(k), ease: None, response: None });
         }
         a.keys.sort_by(|x, y| x.time.partial_cmp(&y.time).unwrap_or(std::cmp::Ordering::Equal));
     }
@@ -576,7 +682,7 @@ fn anim1(v: Option<&serde_json::Value>, default: f32) -> Animated<f32> {
         for k in keys {
             let t = tick(k.get("time").unwrap_or(&serde_json::Value::Null));
             let val = k.get("value").and_then(|x| x.get("v")).map(f32_of).unwrap_or(base);
-            a.keys.push(Key { time: t, value: val, interp: interp_of(k) });
+            a.keys.push(Key { time: t, value: val, interp: interp_of(k), ease: None, response: None });
         }
         a.keys.sort_by(|x, y| x.time.partial_cmp(&y.time).unwrap_or(std::cmp::Ordering::Equal));
     }
@@ -1010,6 +1116,43 @@ fn resolve(root: &Path, path: &str) -> PathBuf {
 }
 
 impl Comp {
+    /// The visual size of a layer's content before its transform.
+    pub fn content_size(&self, layer: &Layer, root: &Path) -> [f32; 2] {
+        match &layer.kind {
+            Some(LayerKind::Solid { .. }) => [self.width as f32, self.height as f32],
+            Some(LayerKind::Text { text }) => text_path(text, 1.0).map(|p| {
+                let b = p.bounds();
+                [b.width(), b.height()]
+            }).unwrap_or([0.0, 0.0]),
+            Some(LayerKind::Shape { shape }) => shape_path(&shape.kind, 1.0).map(|p| {
+                let b = p.bounds();
+                [b.width(), b.height()]
+            }).unwrap_or([0.0, 0.0]),
+            Some(LayerKind::Image { path }) => image::image_dimensions(resolve(root, path)).map(|(w, h)| [w as f32, h as f32]).unwrap_or([self.width as f32, self.height as f32]),
+            Some(LayerKind::Video { .. }) => [self.width as f32, self.height as f32],
+            Some(LayerKind::Audio { .. }) | None => [0.0, 0.0],
+        }
+    }
+
+    /// A layer's visual box at a comp time, including scale, anchor and the
+    /// axis-aligned extent of its rotation. Used by the align panel.
+    pub fn layer_bounds(&self, layer: &Layer, comp_time: f64, root: &Path) -> Bounds {
+        let local = layer.local(comp_time);
+        let size = self.content_size(layer, root);
+        let s = layer.transform.scale.at(local);
+        let w = size[0] * s[0].abs() / 100.0;
+        let h = size[1] * s[1].abs() / 100.0;
+        let rot = layer.transform.rotation.at(local).to_radians();
+        let pos = layer.transform.position.at(local);
+        let ax = -layer.transform.anchor[0] * s[0] / 100.0;
+        let ay = -layer.transform.anchor[1] * s[1] / 100.0;
+        let cx = pos[0] + ax * rot.cos() - ay * rot.sin();
+        let cy = pos[1] + ax * rot.sin() + ay * rot.cos();
+        let bw = w * rot.cos().abs() + h * rot.sin().abs();
+        let bh = w * rot.sin().abs() + h * rot.cos().abs();
+        Bounds::new(cx, cy, bw, bh)
+    }
+
     fn layer_transform(&self, layer: &Layer, local: f64, scale: f32) -> SkTransform {
         let pos = layer.transform.position.at(local);
         let s = layer.transform.scale.at(local);
@@ -1296,6 +1439,56 @@ mod tests {
         std::fs::write(&p, serde_json::to_vec_pretty(&c.to_ecproj()).unwrap()).unwrap();
         let o = crate::util::command(&cli).args(["info", "--project"]).arg(&p).output().unwrap();
         assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    }
+
+    #[test]
+    fn a_curva_puxada_desenha_o_overshoot() {
+        let mut a = Animated::new(0.0f32);
+        a.set(0.0, 0.0, Interp::EaseInOut);
+        a.set(1.0, 100.0, Interp::EaseInOut);
+        a.keys[0].ease = Some(EaseCurve::LINEAR);
+        assert!((a.at(0.5) - 50.0).abs() < 1e-3, "{}", a.at(0.5));
+        a.keys[0].ease = Some(EaseCurve::BACK_OUT);
+        let peak = (0..=100).map(|i| a.at(i as f64 / 100.0)).fold(f32::MIN, f32::max);
+        assert!(peak > 101.0, "a volta deveria passar da chave: {peak}");
+    }
+
+    #[test]
+    fn a_resposta_estica_o_valor_depois_da_chave() {
+        let mut a = Animated::new(0.0f32);
+        a.set(0.0, 0.0, Interp::Linear);
+        a.set(0.5, 100.0, Interp::Linear);
+        a.keys[1].response = Some(Response { amount: 30.0, frequency: 2.0, decay: 4.0, duration: 1.0, mode: crate::motion::ResponseMode::Oscillate });
+        let peak = (50..=120).map(|i| a.at(i as f64 / 100.0)).fold(f32::MIN, f32::max);
+        assert!(peak > 104.0, "a cauda deveria passar da chave: {peak}");
+        let rest = a.at(1.4);
+        assert!((rest - 100.0).abs() < 0.5, "a cauda deve assentar: {rest}");
+    }
+
+    #[test]
+    fn a_curva_e_a_resposta_sobrevivem_ao_arquivo() {
+        let mut c = Comp::new("curvas", 1080, 1920, 30.0, 2.0);
+        let i = c.add(LayerKind::Solid { color: [1.0, 0.5, 0.2] });
+        c.layers[i].opacity.set(0.0, 0.0, Interp::Linear);
+        c.layers[i].opacity.set(1.0, 100.0, Interp::Linear);
+        c.layers[i].opacity.keys[0].ease = Some(EaseCurve::BACK_OUT);
+        c.layers[i].opacity.keys[1].response = Some(Response { amount: 30.0, frequency: 3.0, decay: 4.0, duration: 0.8, mode: crate::motion::ResponseMode::Impact });
+        let text = serde_json::to_string(&c).unwrap();
+        let back: Comp = serde_json::from_str(&text).unwrap();
+        assert_eq!(back.layers[i].opacity.keys[0].ease, Some(EaseCurve::BACK_OUT));
+        assert_eq!(back.layers[i].opacity.keys[1].response, c.layers[i].opacity.keys[1].response);
+    }
+
+    #[test]
+    fn a_caixa_da_camada_segue_posicao_e_escala() {
+        let mut c = Comp::new("caixa", 1080, 1920, 30.0, 2.0);
+        let i = c.add(LayerKind::Shape { shape: ShapeSpec { kind: ShapeKind::Rect { w: 200.0, h: 100.0, round: 0.0 }, ..Default::default() } });
+        c.layers[i].transform.position = Animated::new([300.0, 400.0]);
+        c.layers[i].transform.scale = Animated::new([50.0, 50.0]);
+        let d = tempfile::tempdir().unwrap();
+        let b = c.layer_bounds(&c.layers[i], 0.0, d.path());
+        assert!((b.cx - 300.0).abs() < 1e-3 && (b.cy - 400.0).abs() < 1e-3, "{b:?}");
+        assert!((b.w - 100.0).abs() < 1e-3 && (b.h - 50.0).abs() < 1e-3, "{b:?}");
     }
 
     #[test]

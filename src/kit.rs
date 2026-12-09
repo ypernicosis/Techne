@@ -423,8 +423,7 @@ pub fn chip(ui: &mut Ui, glyph: Option<&str>, label: &str, active: bool, p: Pale
     let g = ui.fonts_mut(|f| f.layout_job(job));
     let (rect, r) = ui.allocate_exact_size(egui::vec2(g.size().x + 20.0, 26.0), Sense::click());
     let fill = if active { p.accent_soft } else if r.hovered() { p.bg_hover } else { Color32::TRANSPARENT };
-    let stroke = if active { Stroke::NONE } else { Stroke::new(1.0_f32, p.border) };
-    ui.painter().rect(rect, 7.0, fill, stroke, egui::StrokeKind::Inside);
+    ui.painter().rect(rect, 7.0, fill, Stroke::NONE, egui::StrokeKind::Inside);
     ui.painter().galley(egui::pos2(rect.left() + 10.0, rect.center().y - g.size().y / 2.0), g, p.text);
     if r.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);

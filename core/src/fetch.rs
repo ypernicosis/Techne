@@ -82,9 +82,11 @@ pub fn command(program: &Path, req: &Request, dir: &Path) -> std::process::Comma
     if req.mode == Mode::Audio {
         c.args(["-x", "--audio-format", "mp3", "--audio-quality", "0"]);
     } else {
+        // Prefer H.264: it plays everywhere and needs no long recode. Sites
+        // that only have VP9/AV1 fall back to the plain best video.
         let f = match quality_filter(&req.quality) {
-            Some(q) => format!("bv*{q}+ba/b{q}"),
-            None => "bv*+ba/b".to_string(),
+            Some(q) => format!("bv*[vcodec^=avc1]{q}+ba/bv*{q}+ba/b{q}"),
+            None => "bv*[vcodec^=avc1]+ba/bv*+ba/b".to_string(),
         };
         c.args(["-f", &f, "--merge-output-format", "mp4"]);
         c.args(["--recode-video", "mp4"]);
@@ -97,6 +99,51 @@ pub fn command(program: &Path, req: &Request, dir: &Path) -> std::process::Comma
     c
 }
 
+/// Where a download goes: a folder inside the vault, or any folder of the
+/// computer (absolute, or `~/…`). Empty means the classic `Filmes/Baixados`.
+pub fn resolve_dir(root: &Path, folder: &str) -> PathBuf {
+    let f = folder.trim();
+    if f.is_empty() {
+        return root.join("Filmes/Baixados");
+    }
+    if f == "~" {
+        if let Some(h) = dirs::home_dir() {
+            return h;
+        }
+    }
+    if let Some(rest) = f.strip_prefix("~/") {
+        if let Some(h) = dirs::home_dir() {
+            return h.join(rest);
+        }
+    }
+    let p = PathBuf::from(f);
+    if p.is_absolute() {
+        p
+    } else {
+        root.join(p)
+    }
+}
+
+/// The folder chosen for downloads (one per vault), as typed or picked.
+pub fn folder_path(root: &Path) -> PathBuf {
+    root.join(".obsidian/techne/download-folder.txt")
+}
+
+pub fn load_folder(root: &Path) -> Option<String> {
+    std::fs::read_to_string(folder_path(root))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+pub fn save_folder(root: &Path, folder: &str) -> Result<(), String> {
+    let p = folder_path(root);
+    if let Some(d) = p.parent() {
+        std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
+    }
+    std::fs::write(p, folder.trim()).map_err(|e| e.to_string())
+}
+
 /// Runs yt-dlp and returns (final path, full log). Blocking: worker thread.
 pub fn download(req: &Request, root: &Path) -> Result<(PathBuf, String), String> {
     let program = yt_dlp().ok_or_else(|| {
@@ -106,7 +153,7 @@ pub fn download(req: &Request, root: &Path) -> Result<(PathBuf, String), String>
     if !valid_url(&req.url) {
         return Err("Cole um link http(s) válido.".into());
     }
-    let dir = if req.folder.trim().is_empty() { root.join("Filmes/Baixados") } else { root.join(req.folder.trim()) };
+    let dir = resolve_dir(root, &req.folder);
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let out = command(&program, req, &dir).output().map_err(|e| format!("Não consegui rodar o yt-dlp: {e}"))?;
     let stdout = String::from_utf8_lossy(&out.stdout).to_string();
@@ -179,5 +226,17 @@ mod tests {
         let all = args.join(" ");
         assert!(all.contains("-x --audio-format mp3"), "{all}");
         assert!(!all.contains("--no-playlist"), "{all}");
+    }
+
+    #[test]
+    fn o_destino_pode_ser_qualquer_pasta() {
+        let root = Path::new("/cofre");
+        assert_eq!(resolve_dir(root, ""), root.join("Filmes/Baixados"));
+        assert_eq!(resolve_dir(root, "Filmes/Meus"), root.join("Filmes/Meus"));
+        let fora = tempfile::tempdir().unwrap().path().join("fora");
+        assert_eq!(resolve_dir(root, fora.to_str().unwrap()), fora);
+        if let Some(home) = dirs::home_dir() {
+            assert_eq!(resolve_dir(root, "~/Movies"), home.join("Movies"));
+        }
     }
 }

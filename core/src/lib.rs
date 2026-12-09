@@ -14,11 +14,14 @@
 //! - `script`   — QuickJS for `dataviewjs` blocks and Templater commands
 //! - `calendar` — a month of daily notes for the calendar view
 //! - `board`    — storyboards: file format, brushes, compositing, tracing
+//! - `model`    — the Blender-inspired modeling engine: BMesh, depsgraph,
+//!                modifiers, scene data-blocks and the software viewport
 //! - `moodboard` — reference boards: documents, storage, layout and palettes
 //! - `tracker`  — habits as notes, cadences, streaks and the vault's tasks
 
 pub mod canvas;
 pub mod capture;
+pub mod character;
 pub mod css_theme;
 pub mod mermaid;
 pub mod moodboard;
@@ -57,8 +60,10 @@ pub mod reader;
 pub mod tracker;
 pub mod techne;
 pub mod compositor;
+pub mod motion;
 pub mod halftone;
 pub mod mesh;
+pub mod model;
 pub mod lace;
 pub mod raster;
 pub mod sprite_light;
@@ -70,4 +75,9 @@ pub mod psd;
 pub mod docx_import;
 pub mod vault_layout;
 pub mod audio;
+pub mod daw;
 pub mod dev;
+/// A engine do estúdio dev: rasterizador, fluidos e volume (crate `motor`).
+pub mod engine {
+    pub use motor::*;
+}

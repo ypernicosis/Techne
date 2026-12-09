@@ -249,7 +249,6 @@ pub fn quat_slerp(a: [f32; 4], b: [f32; 4], t: f32) -> [f32; 4] {
     let theta = d.clamp(-1.0, 1.0).acos();
     let s = (1.0 - t) * theta;
     let st = t * theta;
-    let (sa, sb) = (s.sin(), st.sin());
     let (ca, cb) = (s.cos(), st.cos());
     let r = [
         a[0] * ca + bb[0] * cb,

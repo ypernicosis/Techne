@@ -380,6 +380,7 @@ impl App {
     pub fn open_vault(&mut self, ctx: &egui::Context, root: PathBuf) {
         self.save_all();
         if self.tabs.iter().any(Tab::dirty) || self.windows.iter().filter_map(|w| w.tab.as_ref()).any(Tab::dirty) {
+            self.toast("Não foi possível trocar de cofre: há alterações não salvas.");
             return;
         }
         self.windows.clear();
@@ -2199,7 +2200,7 @@ impl App {
                     st.cinema.open(&root, &rel);
                 }
             }
-            if kind == crate::studios::Kind::Audio && st.audio.selected.is_none() {
+            if kind == crate::studios::Kind::Audio && st.audio.selected.is_none() && st.audio.session.is_none() {
                 if let Some(first) = st.audio.files.first().map(|m| m.path.clone()) {
                     st.audio.select(&root, &first);
                 }
@@ -2231,8 +2232,11 @@ impl App {
             .inner_margin(egui::Margin { left: 20, right: 20, top: 0, bottom: 0 });
         let mut keep = true;
         ui.scope_builder(egui::UiBuilder::new().max_rect(card), |ui| {
-            ui.set_clip_rect(card);
+            ui.set_clip_rect(card.expand(20.0));
             page.show(ui, |ui| {
+                // The sheet is the window's paper: never let a child's size
+                // (or an open dialog) shrink it to the content.
+                ui.set_min_height((card.height() - 2.0).max(0.0));
                 keep = match st.kind {
                     crate::studios::Kind::Home => self.techne_ui(&mut st, ui),
                     crate::studios::Kind::Literature => self.literature_ui(&mut st, ui),
@@ -2243,6 +2247,17 @@ impl App {
                 };
             });
         });
+        if keep && st.switch_vault {
+            st.switch_vault = false;
+            if let Some(root) = self.vault.as_ref().map(|v| v.root.clone()) {
+                st.save(&root);
+            }
+            self.vault = None;
+            self.tabs.clear();
+            self.windows.clear();
+            self.studio = None;
+            return;
+        }
         if keep {
             st.save_works_if_dirty(self.vault.as_ref().map(|v| v.root.as_path()));
             self.studio_dialogs(&mut st, ui.ctx());
@@ -2391,7 +2406,8 @@ impl App {
             Some(crate::images_ui::ImageAction::Print(key)) => {
                 self.enter_studio_kind(crate::studios::Kind::Visual);
                 if let Some(st) = self.studio.as_mut() {
-                    st.visual.tab = crate::studios::visual::Tab::Print;
+                    st.visual.tab = crate::studios::visual::Tab::Paint;
+                    st.visual.tool = Some(crate::studios::visual::Tool::Print);
                     st.visual.print.open(&key);
                 }
             }

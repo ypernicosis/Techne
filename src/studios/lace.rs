@@ -18,7 +18,10 @@ pub enum View {
     #[default]
     ThreeD,
     Plan,
+    Art,
 }
+
+pub const ART_QUAD: [[f32; 2]; 4] = [[0.37, 0.24], [0.63, 0.24], [0.63, 0.50], [0.37, 0.50]];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Export {
@@ -27,6 +30,18 @@ pub enum Export {
     Obj,
     Png,
     Json,
+    /// A renda plana com alfa, para decal/alpha no 3D ou composição 2D.
+    Texture,
+}
+
+/// O desenho do personagem em que a renda será assentada.
+pub struct Art {
+    pub path: PathBuf,
+    pub name: String,
+    pub w: u32,
+    pub h: u32,
+    pub rgba: Vec<u8>,
+    pub tex: egui::TextureHandle,
 }
 
 pub struct Lace {
@@ -43,6 +58,18 @@ pub struct Lace {
     pub recipes: Vec<String>,
     pub last_ms: f32,
     pub show_help: bool,
+    /* ── sobre a arte (2D) ─────────────────────────────────────────────── */
+    pub art: Option<Art>,
+    /// Cantos do quadrilátero em coordenadas normalizadas da arte: TL, TR, BR, BL.
+    pub art_quad: [[f32; 2]; 4],
+    pub art_opacity: f32,
+    pub art_drag: Option<usize>,
+    /// Um desenho para abrir quando o modo arte aparecer (usado por
+    /// `TECHNE_LACE_ART` e por atalhos externos).
+    pub pending_art: Option<PathBuf>,
+    lace_tex: Option<egui::TextureHandle>,
+    lace_tex_rev: u64,
+    tex_rev: u64,
 }
 
 impl Default for Lace {
@@ -61,6 +88,14 @@ impl Default for Lace {
             recipes: Vec::new(),
             last_ms: 0.0,
             show_help: true,
+            art: None,
+            art_quad: ART_QUAD,
+            art_opacity: 0.90,
+            art_drag: None,
+            pending_art: None,
+            lace_tex: None,
+            lace_tex_rev: u64::MAX,
+            tex_rev: 0,
         }
     }
 }
@@ -72,6 +107,7 @@ impl Lace {
             self.last_ms = doc.stats.build_ms;
             self.doc = Some(doc);
             self.dirty = false;
+            self.tex_rev = self.tex_rev.wrapping_add(1);
         }
     }
 
@@ -80,6 +116,59 @@ impl Lace {
         self.yaw = -0.22;
         self.pitch = 0.10;
     }
+
+    /// Abre o desenho do personagem para assentar a renda sobre ele.
+    pub fn open_art(&mut self, ctx: &egui::Context, path: PathBuf) -> Result<(), String> {
+        let img = image::open(&path).map_err(|e| format!("não foi possível abrir {}: {e}", path.display()))?;
+        let rgba = img.to_rgba8();
+        let (w, h) = rgba.dimensions();
+        if w == 0 || h == 0 {
+            return Err("o desenho está vazio".into());
+        }
+        let color = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], rgba.as_raw());
+        let tex = ctx.load_texture("lace-art", color, egui::TextureOptions::LINEAR);
+        let name = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "desenho".into());
+        self.art = Some(Art { path, name: name.clone(), w, h, rgba: rgba.into_raw(), tex });
+        self.art_quad = ART_QUAD;
+        self.art_drag = None;
+        self.status = format!("desenho aberto: {name} · {w} × {h}");
+        Ok(())
+    }
+
+    /// A textura de renda para o viewport 2D; refeita só quando a receita muda.
+    pub fn ensure_lace_texture(&mut self, ctx: &egui::Context) {
+        if self.lace_tex.is_some() && self.lace_tex_rev == self.tex_rev {
+            return;
+        }
+        let Some(doc) = self.doc.as_ref() else { return };
+        let (rgba, w, h) = lace::render_pattern_rgba(doc, 1000, 1400);
+        let color = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
+        self.lace_tex = Some(ctx.load_texture("lace-art-texture", color, egui::TextureOptions::LINEAR));
+        self.lace_tex_rev = self.tex_rev;
+    }
+
+    /// Grava a renda aplicada ao desenho. `overlay_only` grava só a renda com
+    /// alfa, no mesmo tamanho da arte, para colar em qualquer app.
+    pub fn apply_art(&mut self, root: &Path, overlay_only: bool) -> Result<String, String> {
+        self.ensure();
+        let Some(doc) = self.doc.as_ref() else { return Err("a renda ainda não foi gerada".into()) };
+        let Some(art) = self.art.as_ref() else { return Err("abra um desenho primeiro".into()) };
+        let quad_px: [[f32; 2]; 4] = self.art_quad.map(|q| [q[0] * art.w as f32, q[1] * art.h as f32]);
+        let (lace_rgba, lw, lh) = lace::render_pattern_rgba(doc, 1800, 2400);
+        let out = if overlay_only {
+            lace::warp_lace_overlay(&lace_rgba, lw, lh, art.w, art.h, &quad_px, self.art_opacity)
+        } else {
+            lace::composite_on_drawing(&art.rgba, art.w, art.h, &lace_rgba, lw, lh, &quad_px, self.art_opacity)
+        };
+        let stem = techne_core::techne::slug(if art.name.trim().is_empty() { "arte" } else { art.name.trim() });
+        let dir = root.join("Imagens/Renda");
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let file = dir.join(format!("{stem}-{}.png", if overlay_only { "overlay" } else { "renda" }));
+        image::save_buffer(&file, &out, art.w, art.h, image::ColorType::Rgba8).map_err(|e| e.to_string())?;
+        self.status = format!("salvo em Imagens/Renda/{}", file.file_name().unwrap_or_default().to_string_lossy());
+        Ok(file.to_string_lossy().into_owned())
+    }
+
 
     pub fn refresh(&mut self, root: &Path) {
         self.recipes = techne_core::vault::list(root)
@@ -131,6 +220,12 @@ impl Lace {
         if matches!(what, Export::All | Export::Json) {
             std::fs::write(dir.join(format!("{slug}.renda.json")), doc.recipe_json()).map_err(|e| e.to_string())?;
             written.push(format!("{slug}.renda.json"));
+        }
+        if matches!(what, Export::Texture) {
+            let (rgba, tw, th) = lace::render_pattern_rgba(doc, 1800, 2400);
+            let name = format!("{slug}-textura.png");
+            image::save_buffer(dir.join(&name), &rgba, tw, th, image::ColorType::Rgba8).map_err(|e| e.to_string())?;
+            written.push(name);
         }
         self.status = format!("salvo em Modelos/Renda/ · {}", written.join(" · "));
         Ok(self.status.clone())
@@ -275,6 +370,10 @@ impl App {
             });
         });
         ui.add_space(4.0);
+
+        if st.lace.view == View::Art {
+            self.lace_art_controls(st, ui, root);
+        }
 
         // estilos
         kit::section(ui, "o estilo", p);
@@ -437,6 +536,59 @@ impl App {
         ui.label(egui::RichText::new("A mesma receita e a mesma semente dão sempre o mesmo desenho. O botão direito gira a câmera; a roda aproxima; o duplo clique enquadra.").size(10.0).color(p.faint));
     }
 
+    fn lace_art_controls(&mut self, st: &mut Studio, ui: &mut egui::Ui, root: &Path) {
+        let p = self.palette;
+        kit::section(ui, "sobre a arte", p);
+        if let Some(art) = st.lace.art.as_ref() {
+            ui.label(egui::RichText::new(format!("{} · {} × {}", art.name, art.w, art.h)).size(10.5).color(p.muted));
+        }
+        if kit::button(ui, Some(crate::icons::IMAGE), "abrir desenho…", p).clicked() {
+            if let Some(f) = rfd::FileDialog::new().add_filter("imagens", &["png", "jpg", "jpeg", "webp"]).pick_file() {
+                let ctx = ui.ctx().clone();
+                if let Err(e) = st.lace.open_art(&ctx, f) {
+                    st.lace.status = e;
+                }
+            }
+        }
+        if st.lace.art.is_some() {
+            ui.add(egui::Slider::new(&mut st.lace.art_opacity, 0.05..=1.0).text("opacidade"));
+            ui.horizontal_wrapped(|ui| {
+                if kit::button(ui, Some(crate::icons::SAVE), "aplicar no desenho", p).clicked() {
+                    match st.lace.apply_art(root, false) {
+                        Ok(_) => {
+                            if let Some(v) = self.vault.as_mut() { v.rescan(); }
+                            st.lace.refresh(root);
+                        }
+                        Err(e) => st.lace.status = e,
+                    }
+                }
+                if kit::quiet(ui, Some(crate::icons::DOWNLOAD), "overlay PNG", p).clicked() {
+                    match st.lace.apply_art(root, true) {
+                        Ok(_) => {
+                            if let Some(v) = self.vault.as_mut() { v.rescan(); }
+                            st.lace.refresh(root);
+                        }
+                        Err(e) => st.lace.status = e,
+                    }
+                }
+            });
+            if kit::quiet(ui, Some(crate::icons::X), "remover desenho", p).clicked() {
+                st.lace.art = None;
+                st.lace.art_drag = None;
+            }
+            if !st.lace.status.is_empty() {
+                ui.label(egui::RichText::new(&st.lace.status).size(9.5).color(p.muted));
+            }
+            ui.add_space(2.0);
+            ui.label(egui::RichText::new("A sobreposição sai no mesmo tamanho do desenho, com alfa, pronta para colar em qualquer app; o composto já sai com a renda queimada no PNG.").size(9.5).color(p.faint));
+        } else {
+            ui.label(egui::RichText::new("Abra o desenho do personagem e arraste os quatro cantos da renda sobre a roupa. A prévia mostra a textura em perspectiva.").size(10.0).color(p.faint));
+        }
+        ui.add_space(4.0);
+        kit::hairline(ui, p);
+        ui.add_space(4.0);
+    }
+
     fn lace_viewport(&mut self, st: &mut Studio, ui: &mut egui::Ui, rect: egui::Rect) {
         let p = self.palette;
         let painter = ui.painter_at(rect);
@@ -453,44 +605,77 @@ impl App {
         painter.add(egui::Shape::mesh(bg));
 
         let resp = ui.interact(rect, egui::Id::new("lace-viewport"), egui::Sense::click_and_drag());
-        if resp.hovered() {
-            let scroll = ui.input(|i| i.smooth_scroll_delta.y);
-            if scroll.abs() > 0.0 {
-                st.lace.dist = (st.lace.dist * (1.0 - scroll * 0.0015)).clamp(20.0, 4000.0);
+        if st.lace.view != View::Art {
+            if resp.hovered() {
+                let scroll = ui.input(|i| i.smooth_scroll_delta.y);
+                if scroll.abs() > 0.0 {
+                    st.lace.dist = (st.lace.dist * (1.0 - scroll * 0.0015)).clamp(20.0, 4000.0);
+                }
             }
-        }
-        if resp.dragged() {
-            let d = resp.drag_delta();
-            st.lace.yaw -= d.x * 0.008;
-            st.lace.pitch = (st.lace.pitch + d.y * 0.008).clamp(-1.35, 1.35);
-        }
-        if resp.double_clicked() {
-            st.lace.frame();
+            if resp.dragged() {
+                let d = resp.drag_delta();
+                st.lace.yaw -= d.x * 0.008;
+                st.lace.pitch = (st.lace.pitch + d.y * 0.008).clamp(-1.35, 1.35);
+            }
+            if resp.double_clicked() {
+                st.lace.frame();
+            }
+        } else {
+            if st.lace.art.is_none() {
+                if let Some(path) = st.lace.pending_art.take() {
+                    if let Err(e) = st.lace.open_art(ui.ctx(), path) {
+                        st.lace.status = e;
+                    }
+                }
+            }
+            st.lace.ensure_lace_texture(ui.ctx());
+            if st.lace.art.is_some() {
+                handle_art_drag(&mut st.lace, &resp, rect);
+            }
+            if resp.double_clicked() {
+                st.lace.art_quad = ART_QUAD;
+            }
         }
 
         let Some(doc) = st.lace.doc.as_ref() else { return };
         match st.lace.view {
             View::ThreeD => draw_3d(ui, &painter, rect, doc, &st.lace),
             View::Plan => draw_plan(&painter, rect, doc, p),
+            View::Art => draw_art(&painter, rect, doc, &st.lace),
         }
 
         // etiquetas por cima
-        let title = format!("{} · {} · {}", doc.spec.style.label(), doc.spec.fabric.label(), doc.spec.drape.label());
+        let title = match st.lace.view {
+            View::Art => st.lace.art.as_ref().map(|a| format!("sobre a arte · {}", a.name)).unwrap_or_else(|| "sobre a arte".into()),
+            _ => format!("{} · {} · {}", doc.spec.style.label(), doc.spec.fabric.label(), doc.spec.drape.label()),
+        };
         painter.text(rect.left_top() + egui::vec2(12.0, 10.0), egui::Align2::LEFT_TOP, title, egui::FontId::proportional(11.5), egui::Color32::from_rgba_unmultiplied(230, 230, 235, 220));
-        let hint = if st.lace.view == View::ThreeD { "arraste para girar · roda aproxima · duplo clique enquadra" } else { "planta do rapport em milímetros" };
+        let hint = match st.lace.view {
+            View::ThreeD => "arraste para girar · roda aproxima · duplo clique enquadra",
+            View::Plan => "planta do rapport em milímetros",
+            View::Art => "arraste os quatro cantos para assentar a renda · duplo clique restaura",
+        };
         painter.text(rect.left_bottom() + egui::vec2(12.0, -10.0), egui::Align2::LEFT_BOTTOM, hint, egui::FontId::proportional(10.0), egui::Color32::from_rgba_unmultiplied(170, 175, 185, 180));
 
         // botões de vista, no canto superior direito
-        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(egui::Rect::from_min_size(rect.right_top() + egui::vec2(-236.0, 8.0), egui::vec2(226.0, 30.0))));
-        child.horizontal(|ui| {
-            if kit::chip(ui, None, "3D", st.lace.view == View::ThreeD, p).clicked() {
+        let ov = egui::Rect::from_min_size(rect.right_top() + egui::vec2(-316.0, 8.0), egui::vec2(306.0, 30.0));
+        painter.rect_filled(ov.expand(5.0), 16.0, egui::Color32::from_black_alpha(105));
+        ui.scope_builder(egui::UiBuilder::new().max_rect(ov).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| {
+            if view_chip(ui, "3D", st.lace.view == View::ThreeD).clicked() {
                 st.lace.view = View::ThreeD;
             }
-            if kit::chip(ui, None, "plano", st.lace.view == View::Plan, p).clicked() {
+            if view_chip(ui, "plano", st.lace.view == View::Plan).clicked() {
                 st.lace.view = View::Plan;
             }
+            if view_chip(ui, "arte", st.lace.view == View::Art).clicked() {
+                st.lace.view = View::Art;
+            }
             if kit::quiet(ui, Some(crate::icons::TARGET), "enquadrar", p).clicked() {
-                st.lace.frame();
+                if st.lace.view == View::Art {
+                    st.lace.art_quad = ART_QUAD;
+                } else {
+                    st.lace.frame();
+                }
             }
         });
     }
@@ -498,6 +683,14 @@ impl App {
     fn lace_inspector(&mut self, st: &mut Studio, ui: &mut egui::Ui, root: &Path) {
         let p = self.palette;
         ui.add_space(2.0);
+        if st.lace.view != View::Art {
+            let label = if st.lace.art.is_some() { "voltar à arte 2D" } else { "aplicar sobre um desenho" };
+            if kit::quiet(ui, Some(crate::icons::IMAGE), label, p).clicked() {
+                st.lace.view = View::Art;
+            }
+            ui.add_space(4.0);
+            kit::hairline(ui, p);
+        }
         kit::section(ui, "a peça", p);
         if let Some(doc) = st.lace.doc.as_ref() {
             let s = &doc.stats;
@@ -526,6 +719,8 @@ impl App {
         ui.add_space(10.0);
         kit::section(ui, "o que é", p);
         ui.label(egui::RichText::new("Renda é fio com buracos desenhados: fundo de tule, motivos, cordonnet, barras e picôs. Aqui o rapport vira geometria sobre um pano com dobras — o OBJ abre no Blender, no Forma ou em qualquer visualizador; o SVG sai em milímetros para laser, bordado ou plotter.").size(10.0).color(p.faint));
+        ui.add_space(6.0);
+        ui.label(egui::RichText::new("3D: o OBJ é o painel de fios; no Blender/Forma use Shrinkwrap ou Surface Deform para colar na roupa, ou a textura PNG como decal. 2D: a vista arte assenta o padrão sobre o desenho e grava o composto.").size(9.5).color(p.faint));
         ui.add_space(8.0);
         if kit::quiet(ui, Some(crate::icons::INFO), "como usar", p).clicked() {
             st.lace.show_help = !st.lace.show_help;
@@ -553,7 +748,7 @@ impl App {
             }
         }
         ui.horizontal_wrapped(|ui| {
-            for (e, label) in [(Export::Svg, "SVG"), (Export::Obj, "OBJ"), (Export::Png, "PNG"), (Export::Json, "JSON")] {
+            for (e, label) in [(Export::Svg, "SVG"), (Export::Obj, "OBJ"), (Export::Png, "PNG"), (Export::Json, "JSON"), (Export::Texture, "textura")] {
                 if kit::quiet(ui, Some(crate::icons::DOWNLOAD), label, p).clicked() {
                     match st.lace.save(root, e) {
                         Ok(s) => {
@@ -571,8 +766,17 @@ impl App {
         if !st.lace.status.is_empty() {
             ui.label(egui::RichText::new(&st.lace.status).size(10.0).color(p.faint));
         }
+        if st.lace.rel.is_some() {
+            if kit::quiet(ui, Some(crate::icons::EXTERNAL_LINK), "abrir OBJ no 3D", p).on_hover_text("Abrir o painel no Blender, Forma ou app associado").clicked() {
+                if let Some(rel) = st.lace.rel.clone() {
+                    if let Err(e) = open::that(root.join(&rel)) {
+                        st.lace.status = format!("não foi possível abrir o OBJ: {e}");
+                    }
+                }
+            }
+        }
         ui.add_space(6.0);
-        ui.label(egui::RichText::new("OBJ + MTL levam os materiais (pano, fundo, motivo, cordonnet, barras, picôs). O PNG é uma prévia de estúdio; o SVG é o padrão plano.").size(9.5).color(p.faint));
+        ui.label(egui::RichText::new("OBJ + MTL levam os materiais (pano, fundo, motivo, cordonnet, barras, picôs). O PNG é uma prévia de estúdio; o SVG é o padrão plano. A textura PNG sai com alfa, para decal/alpha no 3D ou para colar num desenho.").size(9.5).color(p.faint));
     }
 }
 
@@ -583,6 +787,24 @@ fn color_button(ui: &mut egui::Ui, c: &mut [u8; 3]) -> bool {
         *c = [col.r(), col.g(), col.b()];
     }
     r.changed()
+}
+
+/// Um chip legível sobre o fundo escuro do viewport (o chip da interface é
+/// pensado para o papel claro das barras laterais).
+fn view_chip(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response {
+    let fg = if active { egui::Color32::from_rgb(24, 27, 34) } else { egui::Color32::from_rgb(228, 231, 238) };
+    let fill = if active { egui::Color32::from_rgb(228, 231, 238) } else { egui::Color32::TRANSPARENT };
+    let r = ui.add(
+        egui::Button::new(egui::RichText::new(label).size(11.5).color(fg))
+            .fill(fill)
+            .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(120, 126, 138)))
+            .corner_radius(14.0)
+            .min_size(egui::vec2(0.0, 24.0)),
+    );
+    if r.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    r
 }
 
 fn swatch(ui: &mut egui::Ui, c: [u8; 3], p: crate::theme::Palette) -> egui::Response {
@@ -735,6 +957,104 @@ fn draw_plan(painter: &egui::Painter, rect: egui::Rect, doc: &LaceDoc, p: crate:
 }
 
 
+fn art_rect(art: &Art, rect: egui::Rect) -> egui::Rect {
+    let pad = 18.0;
+    let scale = ((rect.width() - pad * 2.0) / art.w as f32)
+        .min((rect.height() - pad * 2.0) / art.h as f32)
+        .max(0.01);
+    egui::Rect::from_center_size(rect.center(), egui::vec2(art.w as f32 * scale, art.h as f32 * scale))
+}
+
+fn handle_art_drag(lace: &mut Lace, resp: &egui::Response, rect: egui::Rect) {
+    let Some(art) = lace.art.as_ref() else { return };
+    let ir = art_rect(art, rect);
+    let pts: Vec<egui::Pos2> = lace
+        .art_quad
+        .iter()
+        .map(|q| egui::pos2(ir.left() + q[0] * ir.width(), ir.top() + q[1] * ir.height()))
+        .collect();
+    if resp.drag_started() {
+        if let Some(p) = resp.interact_pointer_pos() {
+            let mut best: Option<(f32, usize)> = None;
+            for (i, q) in pts.iter().enumerate() {
+                let d = q.distance(p);
+                if d < 26.0 && best.map_or(true, |(bd, _)| d < bd) {
+                    best = Some((d, i));
+                }
+            }
+            lace.art_drag = best.map(|(_, i)| i);
+        }
+    }
+    if resp.dragged() {
+        if let (Some(i), Some(p)) = (lace.art_drag, resp.interact_pointer_pos()) {
+            lace.art_quad[i] = [
+                ((p.x - ir.left()) / ir.width()).clamp(0.0, 1.0),
+                ((p.y - ir.top()) / ir.height()).clamp(0.0, 1.0),
+            ];
+        }
+    }
+    if resp.drag_stopped() {
+        lace.art_drag = None;
+    }
+}
+
+fn draw_art(painter: &egui::Painter, rect: egui::Rect, _doc: &LaceDoc, lace: &Lace) {
+    let Some(art) = lace.art.as_ref() else {
+        painter.text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            "abra um desenho no painel à esquerda",
+            egui::FontId::proportional(13.0),
+            egui::Color32::from_rgba_unmultiplied(180, 185, 195, 200),
+        );
+        painter.text(
+            rect.center() + egui::vec2(0.0, 20.0),
+            egui::Align2::CENTER_CENTER,
+            "a renda será assentada sobre a roupa do personagem",
+            egui::FontId::proportional(10.5),
+            egui::Color32::from_rgba_unmultiplied(130, 135, 145, 180),
+        );
+        return;
+    };
+    let ir = art_rect(art, rect);
+    painter.rect_filled(ir.expand(5.0), 4.0, egui::Color32::from_black_alpha(90));
+    painter.image(art.tex.id(), ir, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), egui::Color32::WHITE);
+    painter.rect_stroke(ir, 2.0, egui::Stroke::new(1.0_f32, egui::Color32::from_rgba_unmultiplied(180, 185, 200, 90)), egui::StrokeKind::Inside);
+
+    let pts: Vec<egui::Pos2> = lace
+        .art_quad
+        .iter()
+        .map(|q| egui::pos2(ir.left() + q[0] * ir.width(), ir.top() + q[1] * ir.height()))
+        .collect();
+    if let Some(tex) = lace.lace_tex.as_ref() {
+        let mut mesh = egui::Mesh::default();
+        mesh.texture_id = tex.id();
+        let alpha = (lace.art_opacity * 255.0) as u8;
+        let uvs = [
+            egui::pos2(0.0, 0.0),
+            egui::pos2(1.0, 0.0),
+            egui::pos2(1.0, 1.0),
+            egui::pos2(0.0, 1.0),
+        ];
+        for (i, p) in pts.iter().enumerate() {
+            mesh.vertices.push(egui::epaint::Vertex { pos: *p, uv: uvs[i], color: egui::Color32::from_white_alpha(alpha) });
+        }
+        mesh.add_triangle(0, 1, 2);
+        mesh.add_triangle(0, 2, 3);
+        painter.add(egui::Shape::mesh(mesh));
+    }
+    // guias do quadrilátero
+    let mut outline = pts.clone();
+    outline.push(pts[0]);
+    painter.add(egui::Shape::line(outline, egui::Stroke::new(1.2_f32, egui::Color32::from_rgba_unmultiplied(238, 240, 246, 200))));
+    for (i, p) in pts.iter().enumerate() {
+        let active = lace.art_drag == Some(i);
+        painter.circle_filled(*p, if active { 7.0 } else { 5.0 }, egui::Color32::from_rgb(235, 237, 242));
+        painter.circle_stroke(*p, if active { 7.0 } else { 5.0 }, egui::Stroke::new(1.5_f32, egui::Color32::from_rgb(30, 34, 42)));
+    }
+}
+
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -775,4 +1095,36 @@ mod tests {
         assert_eq!(l.spec.fabric, Fabric::Chiffon);
         assert!(l.spec.width_mm > 0.0);
     }
+    #[test]
+    fn a_renda_assenta_sobre_um_desenho_2d() {
+        let d = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let rgba = [30u8, 60, 90, 255].repeat(80 * 120);
+        let color = egui::ColorImage::from_rgba_unmultiplied([80, 120], &rgba);
+        let tex = ctx.load_texture("arte-teste", color, egui::TextureOptions::LINEAR);
+        let mut l = Lace::default();
+        l.art = Some(Art {
+            path: PathBuf::from("personagem.png"),
+            name: "personagem".into(),
+            w: 80,
+            h: 120,
+            rgba,
+            tex,
+        });
+        l.view = View::Art;
+        l.art_quad = ART_QUAD;
+        l.art_opacity = 0.9;
+        let composto = l.apply_art(d.path(), false).unwrap();
+        assert!(Path::new(&composto).is_file());
+        let img = image::open(&composto).unwrap().to_rgba8();
+        assert_eq!(img.dimensions(), (80, 120));
+        let overlay = l.apply_art(d.path(), true).unwrap();
+        let img2 = image::open(&overlay).unwrap().to_rgba8();
+        assert!(img2.pixels().any(|p| p[3] == 0), "o overlay precisa ser transparente");
+        assert!(img2.pixels().any(|p| p[3] > 0), "o overlay precisa ter renda");
+        let textura = l.save(d.path(), Export::Texture).unwrap();
+        assert!(textura.contains("textura"));
+        assert!(d.path().join("Modelos/Renda/chantilly-textura.png").is_file());
+    }
+
 }

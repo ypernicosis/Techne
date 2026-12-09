@@ -5,12 +5,39 @@
 
 use super::*;
 use techne_core::board::paint::{self, Mode, ShapeKind};
+use techne_core::lace::{Drape, Ground, LaceDoc, LaceSpec, Motif, Style};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum SelectMode {
     Rect,
     Lasso,
     Ellipse,
+}
+
+/// As opções da ferramenta de renda. A receita completa mora aqui; o lasso
+/// define o recorte e a escala é ajustada ao tamanho da seleção.
+pub(super) struct LaceTool {
+    pub spec: LaceSpec,
+    pub scale: f32,
+    pub opacity: f32,
+    pub fold: f32,
+    pub freq: f32,
+    pub rotation: f32,
+    pub thread: f32,
+}
+
+impl Default for LaceTool {
+    fn default() -> Self {
+        LaceTool {
+            spec: LaceSpec::preset(Style::Chantilly),
+            scale: 0.9,
+            opacity: 0.95,
+            fold: 0.035,
+            freq: 1.4,
+            rotation: 0.0,
+            thread: 2.2,
+        }
+    }
 }
 
 pub(super) struct ToolOpts {
@@ -20,6 +47,7 @@ pub(super) struct ToolOpts {
     pub fill_all: bool,
     pub fill_behind: bool,
     pub lasso_opacity: f32,
+    pub lace: LaceTool,
     pub shape: ShapeKind,
     pub shape_width: f32,
     pub shape_fill: bool,
@@ -28,7 +56,7 @@ pub(super) struct ToolOpts {
 
 impl Default for ToolOpts {
     fn default() -> Self {
-        ToolOpts { fill_tol: 40, fill_expand: 2, fill_all: true, fill_behind: false, lasso_opacity: 1.0, shape: ShapeKind::Rect, shape_width: 4.0, shape_fill: false, select: SelectMode::Rect }
+        ToolOpts { fill_tol: 40, fill_expand: 2, fill_all: true, fill_behind: false, lasso_opacity: 1.0, lace: LaceTool::default(), shape: ShapeKind::Rect, shape_width: 4.0, shape_fill: false, select: SelectMode::Rect }
     }
 }
 
@@ -181,6 +209,73 @@ impl BoardEditor {
         let mode = if erase { Mode::Erase } else if lock { Mode::Atop } else { Mode::Over };
         let a = self.ts.opts.lasso_opacity;
         let ch = paint::apply_mask(&mut self.doc, &layer, x0 - off.0 as i32, y0 - off.1 as i32, w, h, &cov, self.color, a, mode);
+        self.commit_tiles(&layer, ch);
+        Ok(())
+    }
+
+    /// Transforma a região do laço em renda: gera o rapport, deforma-o com a
+    /// dobra 2D escolhida e o compõe na camada, recortado pela máscara.
+    pub(super) fn lace_fill(&mut self, pts: &[egui::Pos2]) -> Result<(), String> {
+        if pts.len() < 3 {
+            return Ok(());
+        }
+        let (layer, off, lock) = self.drawable()?;
+        let Some((x0, y0, w, h)) = self.clip_box(bbox(pts).expand(2.0)) else { return Ok(()) };
+        if w == 0 || h == 0 {
+            return Ok(());
+        }
+        if w * h > 16_000_000 {
+            return Err("Aproxime para aplicar a renda: a seleção é grande demais.".into());
+        }
+        let poly: Vec<(f64, f64)> = pts.iter().map(|p| (p.x as f64, p.y as f64)).collect();
+        let cov = paint::polygon_mask(&[poly], x0 as f64, y0 as f64, w, h);
+        let l = &self.ts.opts.lace;
+        let mut spec = l.spec.clone();
+        spec.width_mm = (w as f32).min(400.0);
+        spec.height_mm = (h as f32).min(500.0);
+        spec.motif_scale = l.scale;
+        spec.thread_mm = l.thread;
+        spec.cordonnet_mm = (l.thread * 2.6).max(1.0);
+        spec.ground_step_mm = (l.thread * 8.0).max(4.0);
+        spec.density = l.spec.density;
+        spec.border = false;
+        spec.picot = false;
+        spec.show_cloth = false;
+        spec.drape = Drape::Flat;
+        let doc = LaceDoc::build(&spec);
+        let tw = (w * 2).clamp(128, 1600) as u32;
+        let th = (h * 2).clamp(128, 1600) as u32;
+        let (tex, tw, th) = techne_core::lace::render_pattern_rgba(&doc, tw, th);
+        let warped = techne_core::lace::warp_pattern_2d(&tex, tw, th, w as u32, h as u32, l.rotation, l.fold, l.freq, 1.7);
+        let op = (l.opacity.clamp(0.0, 1.0) * 255.0).round() as u32;
+        let mut px = vec![0u8; w * h * 4];
+        for i in 0..w * h {
+            let c = cov[i] as u32;
+            if c == 0 {
+                continue;
+            }
+            let a = warped[i * 4 + 3] as u32 * c / 255 * op / 255;
+            if a == 0 {
+                continue;
+            }
+            let j = i * 4;
+            // `paint::apply_image` recebe alfa pré-multiplicado
+            px[j] = ((warped[j] as u32 * a + 127) / 255) as u8;
+            px[j + 1] = ((warped[j + 1] as u32 * a + 127) / 255) as u8;
+            px[j + 2] = ((warped[j + 2] as u32 * a + 127) / 255) as u8;
+            px[j + 3] = a as u8;
+        }
+        let ch = paint::apply_image(
+            &mut self.doc,
+            &layer,
+            x0 - off.0 as i32,
+            y0 - off.1 as i32,
+            w,
+            h,
+            &px,
+            1.0,
+            if lock { Mode::Atop } else { Mode::Over },
+        );
         self.commit_tiles(&layer, ch);
         Ok(())
     }
@@ -389,7 +484,7 @@ impl BoardEditor {
                     }
                 }
             }
-            Tool::Lasso | Tool::Select => {
+            Tool::Lasso | Tool::Lace | Tool::Select => {
                 if resp.drag_started_by(egui::PointerButton::Primary) {
                     if let Some(c) = origin {
                         self.ts.pts = vec![c];
@@ -397,7 +492,7 @@ impl BoardEditor {
                     }
                 } else if !self.ts.pts.is_empty() {
                     if let Some(c) = pos {
-                        let lasso = self.tool == Tool::Lasso || self.ts.opts.select == SelectMode::Lasso;
+                        let lasso = matches!(self.tool, Tool::Lasso | Tool::Lace) || self.ts.opts.select == SelectMode::Lasso;
                         let last = *self.ts.pts.last().unwrap();
                         if !lasso {
                             self.ts.pts.truncate(1);
@@ -410,6 +505,9 @@ impl BoardEditor {
                         if self.tool == Tool::Lasso {
                             let pts = std::mem::take(&mut self.ts.pts);
                             err = self.lasso_fill(&pts, self.ts.lasso_erase).err();
+                        } else if self.tool == Tool::Lace {
+                            let pts = std::mem::take(&mut self.ts.pts);
+                            err = self.lace_fill(&pts).err();
                         } else {
                             let poly = self.select_polygon(mods.shift);
                             self.ts.pts.clear();
@@ -524,7 +622,7 @@ impl BoardEditor {
     /// Keys of the region tools.
     pub(super) fn tool_keys(&mut self, ui: &egui::Ui) {
         let k = |key| ui.input(|i| i.key_pressed(key) && i.modifiers.is_none());
-        for (key, t) in [(egui::Key::G, Tool::Fill), (egui::Key::L, Tool::Lasso), (egui::Key::U, Tool::Shape), (egui::Key::M, Tool::Select), (egui::Key::V, Tool::Move)] {
+        for (key, t) in [(egui::Key::G, Tool::Fill), (egui::Key::L, Tool::Lasso), (egui::Key::R, Tool::Lace), (egui::Key::U, Tool::Shape), (egui::Key::M, Tool::Select), (egui::Key::V, Tool::Move)] {
             if k(key) {
                 self.tool = t;
             }
@@ -586,18 +684,25 @@ impl BoardEditor {
         let col = Color32::from_rgb(self.color[0], self.color[1], self.color[2]);
         let blue = Color32::from_rgb(0x2f, 0x80, 0xed);
         let shift = ui.input(|i| i.modifiers.shift);
-        // a lasso or selection being drawn
+        // a lasso, lace region or selection being drawn
         if !self.ts.pts.is_empty() {
             let poly: Vec<egui::Pos2> = if self.tool == Tool::Select { self.select_polygon(shift) } else { self.ts.pts.clone() };
             let pts: Vec<egui::Pos2> = poly.iter().map(|p| fc(*p)).collect();
             if pts.len() >= 2 {
-                if self.tool == Tool::Lasso {
-                    let fill = if self.ts.lasso_erase { Color32::from_white_alpha(90) } else { col.gamma_multiply(0.35) };
+                if matches!(self.tool, Tool::Lasso | Tool::Lace) {
+                    let fill = if self.tool == Tool::Lace {
+                        Color32::from_rgba_unmultiplied(self.ts.opts.lace.spec.thread_color[0], self.ts.opts.lace.spec.thread_color[1], self.ts.opts.lace.spec.thread_color[2], 55)
+                    } else if self.ts.lasso_erase {
+                        Color32::from_white_alpha(90)
+                    } else {
+                        col.gamma_multiply(0.35)
+                    };
                     painter.add(egui::Shape::Path(egui::epaint::PathShape { points: pts.clone(), closed: true, fill, stroke: egui::Stroke::NONE.into() }));
                 }
                 let mut closed = pts.clone();
                 closed.push(pts[0]);
-                painter.extend(egui::Shape::dashed_line(&closed, egui::Stroke::new(1.0_f32, if self.tool == Tool::Lasso { Color32::BLACK } else { blue }), 4.0, 3.0));
+                let line = if self.tool == Tool::Lace { Color32::from_rgb(196, 154, 76) } else if self.tool == Tool::Lasso { Color32::BLACK } else { blue };
+                painter.extend(egui::Shape::dashed_line(&closed, egui::Stroke::new(1.0_f32, line), 4.0, 3.0));
             }
         }
         // the shape being drawn
@@ -688,6 +793,86 @@ impl BoardEditor {
                 ui.label(small("Opacidade"));
                 ui.spacing_mut().slider_width = 80.0;
                 ui.add(egui::Slider::new(&mut o.lasso_opacity, 0.05..=1.0).show_value(false));
+            }
+            Tool::Lace => {
+                {
+                    let l = &mut self.ts.opts.lace;
+                    ui.label(small("renda"));
+                    let mut style = l.spec.style;
+                    egui::ComboBox::from_id_salt("board-lace-style")
+                        .width(88.0)
+                        .selected_text(style.label())
+                        .show_ui(ui, |ui| {
+                            for s in Style::ALL {
+                                ui.selectable_value(&mut style, s, s.label());
+                            }
+                        });
+                    if style != l.spec.style {
+                        let color = l.spec.thread_color;
+                        let seed = l.spec.seed;
+                        let density = l.spec.density;
+                        l.spec = LaceSpec::preset(style);
+                        l.spec.thread_color = color;
+                        l.spec.seed = seed;
+                        l.spec.density = density;
+                    }
+                    let mut c = egui::Color32::from_rgb(l.spec.thread_color[0], l.spec.thread_color[1], l.spec.thread_color[2]);
+                    if ui.color_edit_button_srgba(&mut c).on_hover_text("Cor do fio").changed() {
+                        l.spec.thread_color = [c.r(), c.g(), c.b()];
+                    }
+                    ui.spacing_mut().slider_width = 66.0;
+                    ui.add(egui::Slider::new(&mut l.scale, 0.4..=1.8).show_value(false)).on_hover_text("Escala do motivo");
+                    ui.add(egui::Slider::new(&mut l.opacity, 0.1..=1.0).show_value(false)).on_hover_text("Opacidade da renda");
+                    let more = ui.make_persistent_id("board-lace-more");
+                    let r = kit::icon_button(ui, icons::SLIDERS_HORIZONTAL, "Motivo, fundo, dobra, fio e semente", false, p);
+                    if r.clicked() {
+                        egui::Popup::toggle_id(ui.ctx(), more);
+                    }
+                    egui::Popup::from_toggle_button_response(&r)
+                        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                        .show(|ui| {
+                            ui.set_min_width(238.0);
+                            ui.spacing_mut().slider_width = 138.0;
+                            ui.label(small("motivo"));
+                            egui::ComboBox::from_id_salt("board-lace-motif")
+                                .width(150.0)
+                                .selected_text(l.spec.motif.label())
+                                .show_ui(ui, |ui| {
+                                    for m in Motif::ALL {
+                                        ui.selectable_value(&mut l.spec.motif, m, m.label());
+                                    }
+                                });
+                            ui.label(small("fundo"));
+                            egui::ComboBox::from_id_salt("board-lace-ground")
+                                .width(150.0)
+                                .selected_text(l.spec.ground.label())
+                                .show_ui(ui, |ui| {
+                                    for g in Ground::ALL {
+                                        ui.selectable_value(&mut l.spec.ground, g, g.label());
+                                    }
+                                });
+                            ui.add(egui::Slider::new(&mut l.spec.density, 0.0..=1.0).text("densidade"));
+                            ui.add(egui::Slider::new(&mut l.fold, 0.0..=0.2).text("dobra 2D"));
+                            ui.add(egui::Slider::new(&mut l.freq, 0.3..=3.0).text("frequência"));
+                            ui.add(egui::Slider::new(&mut l.rotation, -0.7..=0.7).text("rotação"));
+                            ui.add(egui::Slider::new(&mut l.thread, 0.8..=6.0).text("fio px"));
+                            ui.add(egui::DragValue::new(&mut l.spec.seed).speed(1.0).prefix("semente "));
+                        });
+                }
+                if self.ts.sel.is_some() {
+                    if kit::button(ui, Some(icons::SPARKLES), "aplicar na seleção", p).clicked() {
+                        let pts = self.ts.sel.clone().unwrap_or_default();
+                        match self.lace_fill(&pts) {
+                            Ok(()) => {
+                                self.ts.sel = None;
+                                self.error = None;
+                            }
+                            Err(e) => self.error = Some(e),
+                        }
+                    }
+                } else {
+                    ui.label(small("arraste um laço na roupa"));
+                }
             }
             Tool::Shape => {
                 ui.spacing_mut().item_spacing.x = 2.0;

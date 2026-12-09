@@ -220,3 +220,20 @@ fn spread_render_cost() {
     let tile = start.elapsed() / 10;
     println!("2480×3508 facing page: full page {:.2} ms; dirty 512×512 tile {:.2} ms; CPU ratio {:.1}×", whole.as_secs_f64() * 1000.0, tile.as_secs_f64() * 1000.0, whole.as_secs_f64() / tile.as_secs_f64());
 }
+
+#[test]
+fn a_ferramenta_de_renda_preenche_o_laco() {
+    let mut e = editor(false, 1);
+    let pts = vec![egui::pos2(120.0, 100.0), egui::pos2(330.0, 100.0), egui::pos2(330.0, 270.0), egui::pos2(120.0, 270.0)];
+    e.lace_fill(&pts).unwrap();
+    let mut painted = 0;
+    for y in 105..265 {
+        for x in 125..325 {
+            if alpha(&mut e, 1, x, y) > 0 {
+                painted += 1;
+            }
+        }
+    }
+    assert!(painted > 8_000, "pixels de renda: {painted}");
+    assert!(!e.undo.is_empty(), "a renda precisa entrar no undo");
+}

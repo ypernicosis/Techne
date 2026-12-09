@@ -1758,9 +1758,14 @@ pub fn toasts(app: &mut App, ctx: &egui::Context) {
 }
 
 pub fn settings_window(app: &mut App, ctx: &egui::Context) {
+    let opened_id = egui::Id::new("settings-opened");
     if !app.settings_open {
+        ctx.data_mut(|d| d.insert_temp(opened_id, false));
         return;
     }
+    // The click that opened the window is still in this frame's input: an
+    // outside click only closes a window that was already open last frame.
+    let was_open = ctx.data(|d| d.get_temp::<bool>(opened_id).unwrap_or(false));
     let p = app.palette;
     let mut close = ctx.input(|i| i.key_pressed(egui::Key::Escape));
     let mut retheme = false;
@@ -2069,10 +2074,11 @@ pub fn settings_window(app: &mut App, ctx: &egui::Context) {
     // a click outside closes (but not the click that opened it)
     if let Some(w) = win {
         let outside = ctx.input(|i| i.pointer.primary_clicked() && i.pointer.interact_pos().is_some_and(|pos| !w.response.rect.contains(pos) && pos.x > 48.0));
-        if outside && !ctx.any_popup_open() {
+        if was_open && outside && !ctx.any_popup_open() {
             close = true;
         }
     }
+    ctx.data_mut(|d| d.insert_temp(opened_id, !close));
     if retheme {
         if let Some(cfg) = &app.cfg {
             app.appearance.save(cfg);
@@ -2096,7 +2102,7 @@ pub fn vault_picker(app: &mut App, ui: &mut egui::Ui) {
             ui.add_space(12.0);
             ui.label(RichText::new("Techne").font(kit::bold(30.0)).color(p.text));
             ui.add_space(4.0);
-            ui.label(RichText::new("Escolha um cofre para começar.").color(p.muted));
+            ui.label(RichText::new("Escolha um cofre.").color(p.muted));
             ui.add_space(26.0);
             let mut chosen = None;
             egui::Frame::new().fill(p.bg).stroke(egui::Stroke::new(1.0_f32, p.border)).corner_radius(12.0).inner_margin(egui::Margin::same(8)).show(ui, |ui| {

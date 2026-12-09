@@ -16,6 +16,11 @@ viewport 3D; à direita as medidas e os arquivos.*
 | ![eyelet](screenshots/renda-eyelet.png) | ![crochê](screenshots/renda-crochet.png) |
 | Eyelet: o pano furado, com anéis de cetim | Crochê: correntes, margaridas, fio grosso |
 
+![o rapport plano](screenshots/renda-plano.png)
+
+*O mesmo rapport em planta, como sai no SVG: papel claro, tinta escura, fundo
+mais leve que o cordonnet.*
+
 ## O que é renda
 
 Renda não é um tecido no sentido comum. Um tecido é feito de fios que se cruzam
@@ -170,9 +175,97 @@ pontos de sombra em volta. A resolução do pano sobe para 96 divisões na largu
 para que o furo não fique quadrado. O resultado no OBJ tem buracos reais na
 malha, não uma textura.
 
+## A ferramenta de renda no desenho
+
+No editor de desenho (o quadro/pintura do visual studio), a barra de
+ferramentas ganhou **renda (R)**, ao lado de lápis, borracha e laço. O fluxo é o
+que você descreveu:
+
+1. desenhe o personagem e as roupas;
+2. selecione a região da roupa com a seleção em modo **laço** (ou escolha
+   `renda` e desenhe o laço direto);
+3. clique em **renda** e ajuste no toolbar: estilo, cor do fio, escala e
+   opacidade; no popup `ajustes`, motivo, fundo, densidade, **dobra 2D**,
+   frequência, rotação, espessura do fio e semente;
+4. clique em `aplicar na seleção` (ou solte o laço, no modo direto). A região
+   selecionada vira renda na camada ativa, com undo.
+
+A dobra 2D é uma onda senoidal aplicada à textura antes de recortar pelo laço;
+ela faz o padrão acompanhar a dobra desenhada sem precisar de um modelo 3D. O
+recorte é a própria máscara do laço, então a renda termina exatamente na roupa,
+não num retângulo.
+
+## Sobre um desenho (2D)
+
+Gerar a renda é metade do trabalho; a outra é colocá-la na roupa do
+personagem. O modo **arte** existe para isso:
+
+1. `abrir desenho…` carrega um PNG, JPG ou WebP do cofre ou de qualquer pasta.
+2. A renda aparece como uma textura com alfa sobre o desenho, dentro de um
+   quadrilátero de quatro cantos.
+3. Arraste cada canto para assentar a renda no decote, na manga ou na saia.
+   A opacidade controla o quanto a trama aparece sobre a cor da roupa.
+4. `aplicar no desenho` grava o composto em
+   `Imagens/Renda/<nome>-renda.png`; `overlay PNG` grava só a renda deformada,
+   com fundo transparente, no mesmo tamanho da arte, para colar em qualquer
+   editor. O `equadrar`/duplo clique devolve o quadrilátero inicial.
+
+A deformação não é um simples escalonamento: o motor resolve uma homografia
+dos quatro cantos para a textura, então a renda acompanha a perspectiva do
+desenho. A prévia usa a GPU do egui; a gravação usa a mesma homografia em CPU,
+com amostragem bilinear, no tamanho original da arte.
+
+![a tela do modo arte](screenshots/renda-arte.png)
+
+![a renda composta no croqui](screenshots/renda-croqui.png)
+
+*O croqui é um exemplo de demonstração; a mesma tela funciona com o desenho do
+personagem. Este PNG é a saída de `aplicar no desenho`.*
+
+Para o **3D**, o botão `textura` grava a renda plana com alfa em
+`Modelos/Renda/<slug>-textura.png`. Ela serve como decal ou máscara de alpha
+numa roupa no Blender/Forma, enquanto o OBJ entrega a malha de fios já com
+volume. O drape `corpo` aproxima um painel frontal de torso para conferir a
+queda antes de vestir o modelo.
+
+## Vestir um personagem (3D)
+
+O OBJ que sai daqui é a **peça de renda com volume**, não a roupa inteira. O
+fluxo para vestir um personagem é:
+
+1. escolher uma dobra de torso (`corpo`) ou um caimento (`caimento`, `cortina`)
+   que aproxime a queda que você quer;
+2. salvar `OBJ` + `MTL` e abrir no Blender, no Forma ou no editor de malha;
+3. no Blender, usar **Shrinkwrap** ou **Surface Deform** para colar o painel na
+   roupa do personagem; o grupo `cloth` pode ser apagado e ficam só os fios;
+4. para um detalhe plano (decote, manga, barra), usar a `textura` PNG com alfa
+   como decal ou máscara de alpha sobre o tecido do personagem.
+
+O checkbox `pano` também controla a exportação: desmarcado, o OBJ sai só com os
+fios (sem a superfície do pano), pronto para o Shrinkwrap.
+
+O modelador 3D também ganhou um botão **tecido**: escolha estilo, fibra e
+amplitude da dobra e clique em `criar pano com renda`. Ele cria dois objetos
+alinhados — o pano dobrado (editável) e a malha de renda —, ambos com a mesma
+receita. O item `adicionar → tecido com renda` faz o mesmo pelo menu.
+
+O motor não importa a malha do personagem nem simula colisão: ele entrega o
+pano paramétrico e a peça já dobrada. Para aplicar a renda a um tecido que já
+existe no modelo, o caminho atual é `adicionar → malha de renda` (ou usar a
+malha de renda como objeto separado e posicioná-la); a simulação de tecido com
+colisão ainda não está no modelador. A dobra `corpo` serve para conferir a queda
+num torso paramétrico antes de levar para o modelo real.
+
 ## A interface
 
 `visual studio → renda` (ou `TECHNE_VISUAL_TAB=renda`).
+
+A janela é uma só porque a receita é uma só: o que muda é o **contexto** no
+centro. À esquerda ficam os parâmetros que geram a peça; no centro, a vista 3D,
+a planta em milímetros ou o desenho 2D com a renda assentada; à direita, as
+medidas e os arquivos. Para 2D, o desenho é o fundo e a renda é uma textura com
+alfa num quadrilátero de quatro cantos; para 3D, o pano paramétrico é o
+manequim de teste e o OBJ/textura são o produto.
 
 - **estilo**: sete chips que trocam a receita inteira, mantendo tamanho, semente
   e tecido.
@@ -186,15 +279,19 @@ malha, não uma textura.
   do corpo.
 - **a cor do fio**: seis paletas e color picker.
 - **viewport**: arraste para girar, roda para aproximar, duplo clique enquadra;
-  `3D` / `plano`; o plano mostra a planta em milímetros e, no eyelet, os furos.
+  `3D` / `plano` / `arte`; o plano mostra a planta em milímetros e, no eyelet,
+  os furos; `arte` assenta a renda sobre um desenho.
 - **inspetor**: fios, motivos, pontos, comprimento, triângulos, ilhas e tempo de
-  geração; botões `SVG`, `OBJ`, `PNG`, `JSON` e `salvar tudo`.
+  geração; botões `SVG`, `OBJ`, `PNG`, `JSON`, `textura` e `salvar tudo`.
+- **sobre a arte**: `abrir desenho…`, opacidade, `aplicar no desenho`,
+  `overlay PNG` e `remover desenho`, à esquerda quando a vista é `arte`.
 - **receitas no cofre**: toda peça salva deixa um `.renda.json` que pode ser
   reaberto e reproduzido.
 
 ### Arquivos
 
-Tudo sai em `Modelos/Renda/`:
+Os produtos 3D saem em `Modelos/Renda/`; a aplicação 2D sai em
+`Imagens/Renda/`:
 
 | arquivo | conteúdo |
 | --- | --- |
@@ -202,9 +299,14 @@ Tudo sai em `Modelos/Renda/`:
 | `<slug>.svg` | o rapport plano, em milímetros, com grupos por material |
 | `<slug>.obj` + `<slug>.mtl` | a renda 3D sobre o pano, com materiais |
 | `<slug>.png` | prévia de estúdio 1200 × 900, com antisserrilhado 2× |
+| `<slug>-textura.png` | a renda plana com alfa, para decal/alpha no 3D |
+| `Imagens/Renda/<nome>-renda.png` | o desenho com a renda composta |
+| `Imagens/Renda/<nome>-overlay.png` | só a renda deformada, transparente, no tamanho da arte |
 
 O SVG usa `width="…mm"` e `viewBox` em milímetros, então laser, plotter de
-corte e máquinas de bordado recebem a escala certa. O OBJ usa Y para cima, o
+corte e máquinas de bordado recebem a escala certa. Ele sai como folha de
+padrão: papel claro e tinta escura, com opacidade por material (fundo 55%,
+motivo 86%, cordonnet 100%) para a hierarquia continuar legível no papel. O OBJ usa Y para cima, o
 mesmo eixo do visualizador do techne e do Forma.
 
 ## Determinismo

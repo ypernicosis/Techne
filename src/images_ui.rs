@@ -413,6 +413,12 @@ impl ImagesState {
         self.thumb_sized(i, THUMB as f32, false, false)
     }
 
+    /// A preview for another studio (visual's material shelf), at the size it
+    /// will be drawn. Keeps the same loader and cache as the image mode.
+    pub(crate) fn thumb_for(&mut self, i: usize, px: f32) -> Option<egui::TextureId> {
+        self.thumb_sized(i, px, false, false)
+    }
+
     /// The best preview loaded for a picture drawn `px` physical pixels long,
     /// asking for a sharper one when the loaded ones are too small; `full`
     /// allows the picture itself beyond the largest preview.

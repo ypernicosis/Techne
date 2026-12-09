@@ -103,12 +103,33 @@ fn ordinal(n: u32, loc: &Locale) -> String {
     format!("{n}{suffix}")
 }
 
+/// The first day of the week that contains `d`, with weeks starting on `start`.
+fn locale_week_start(d: NaiveDate, start: u32) -> NaiveDate {
+    let back = (d.weekday().num_days_from_sunday() + 7 - start) % 7;
+    d - Duration::days(back as i64)
+}
+
 /// Week of year where weeks start on `start` and week 1 holds January 1st
-/// (moment's `w` for English and Portuguese).
-fn locale_week(d: NaiveDate, start: u32) -> u32 {
-    let jan1 = NaiveDate::from_ymd_opt(d.year(), 1, 1).unwrap();
-    let off = (jan1.weekday().num_days_from_sunday() + 7 - start) % 7;
-    (d.ordinal0() + off) / 7 + 1
+/// (moment's `w` for English and Portuguese). The week-year comes back too:
+/// the last days of December can already be week 1 of the next year, and
+/// every day of a week must carry the same number — `gggg-[W]ww` names one
+/// file per week, not one per side of the year.
+fn locale_week(d: NaiveDate, start: u32) -> (i32, u32) {
+    let first_day = locale_week_start(d, start);
+    // A week starting in the last six days of December holds January 1st of
+    // the next year, so it is week 1 of that year.
+    let year = if first_day.month() == 12 && first_day.day() >= 26 { first_day.year() + 1 } else { first_day.year() };
+    let jan1 = NaiveDate::from_ymd_opt(year, 1, 1).unwrap();
+    let week_one = locale_week_start(jan1, start);
+    let week = ((first_day - week_one).num_days() / 7 + 1) as u32;
+    (year, week)
+}
+
+/// The date of a week's first day from its week-year and week number.
+fn locale_week_date(year: i32, week: u32, start: u32) -> Option<NaiveDate> {
+    let jan1 = NaiveDate::from_ymd_opt(year, 1, 1)?;
+    let week_one = locale_week_start(jan1, start);
+    Some(week_one + Duration::days((week.max(1) as i64 - 1) * 7))
 }
 
 enum Tok<'a> {
@@ -199,8 +220,8 @@ fn moment_field(dt: NaiveDateTime, f: &str, loc: &Locale) -> String {
         "YYYYYY" => format!("{:+07}", d.year()),
         "YYYY" | "Y" => format!("{:04}", d.year()),
         "YY" => format!("{:02}", d.year().rem_euclid(100)),
-        "gggg" => format!("{:04}", d.year()),
-        "gg" => format!("{:02}", d.year().rem_euclid(100)),
+        "gggg" => format!("{:04}", locale_week(d, loc.week_start).0),
+        "gg" => format!("{:02}", locale_week(d, loc.week_start).0.rem_euclid(100)),
         "GGGG" => format!("{:04}", iso.year()),
         "GG" => format!("{:02}", iso.year().rem_euclid(100)),
         "M" => d.month().to_string(),
@@ -219,8 +240,8 @@ fn moment_field(dt: NaiveDateTime, f: &str, loc: &Locale) -> String {
         "dddd" => loc.weekdays[wd].to_string(),
         "e" => ((wd as u32 + 7 - loc.week_start) % 7).to_string(),
         "E" => d.weekday().number_from_monday().to_string(),
-        "w" => locale_week(d, loc.week_start).to_string(),
-        "ww" => format!("{:02}", locale_week(d, loc.week_start)),
+        "w" => locale_week(d, loc.week_start).1.to_string(),
+        "ww" => format!("{:02}", locale_week(d, loc.week_start).1),
         "W" => iso.week().to_string(),
         "WW" => format!("{:02}", iso.week()),
         "H" => dt.hour().to_string(),
@@ -340,6 +361,11 @@ fn luxon_field(dt: NaiveDateTime, f: &str, loc: &Locale) -> String {
 pub fn parse_moment(text: &str, fmt: &str, loc: &Locale) -> Option<NaiveDateTime> {
     let (mut y, mut mo, mut d, mut h, mut mi, mut s) = (1970i32, 1u32, 1u32, 0u32, 0u32, 0u32);
     let mut pm: Option<bool> = None;
+    // `w`/`ww` carry the date on their own: a format like `gggg-[W]ww` has no
+    // month or day, so the date is the first day of that week.
+    let mut week: Option<u32> = None;
+    let mut iso_week: Option<u32> = None;
+    let mut has_date = false;
     let mut rest = text;
     fn num(r: &mut &str, min: usize, max: usize) -> Option<i64> {
         let n = r.bytes().take(max).take_while(|b| b.is_ascii_digit()).count();
@@ -367,17 +393,40 @@ pub fn parse_moment(text: &str, fmt: &str, loc: &Locale) -> Option<NaiveDateTime
                     let v = num(&mut rest, 2, 2)? as i32;
                     y = if v > 68 { 1900 + v } else { 2000 + v };
                 }
-                "M" => mo = num(&mut rest, 1, 2)? as u32,
-                "MM" => mo = num(&mut rest, 2, 2)? as u32,
-                "MMM" => mo = name(&mut rest, &loc.months_short)? as u32 + 1,
-                "MMMM" => mo = name(&mut rest, &loc.months).or_else(|| name(&mut rest, &loc.months_short))? as u32 + 1,
-                "D" => d = num(&mut rest, 1, 2)? as u32,
-                "DD" => d = num(&mut rest, 2, 2)? as u32,
+                "M" => {
+                    mo = num(&mut rest, 1, 2)? as u32;
+                    has_date = true;
+                }
+                "MM" => {
+                    mo = num(&mut rest, 2, 2)? as u32;
+                    has_date = true;
+                }
+                "MMM" => {
+                    mo = name(&mut rest, &loc.months_short)? as u32 + 1;
+                    has_date = true;
+                }
+                "MMMM" => {
+                    mo = name(&mut rest, &loc.months).or_else(|| name(&mut rest, &loc.months_short))? as u32 + 1;
+                    has_date = true;
+                }
+                "D" => {
+                    d = num(&mut rest, 1, 2)? as u32;
+                    has_date = true;
+                }
+                "DD" => {
+                    d = num(&mut rest, 2, 2)? as u32;
+                    has_date = true;
+                }
                 "Do" => {
                     d = num(&mut rest, 1, 2)? as u32;
                     let suffix: usize = rest.chars().take_while(|c| c.is_alphabetic() || *c == 'º').map(|c| c.len_utf8()).sum();
                     rest = &rest[suffix..];
+                    has_date = true;
                 }
+                "w" => week = Some(num(&mut rest, 1, 2)? as u32),
+                "ww" => week = Some(num(&mut rest, 2, 2)? as u32),
+                "W" => iso_week = Some(num(&mut rest, 1, 2)? as u32),
+                "WW" => iso_week = Some(num(&mut rest, 2, 2)? as u32),
                 "H" | "h" | "k" => h = num(&mut rest, 1, 2)? as u32,
                 "HH" | "hh" | "kk" => h = num(&mut rest, 2, 2)? as u32,
                 "m" => mi = num(&mut rest, 1, 2)? as u32,
@@ -404,6 +453,9 @@ pub fn parse_moment(text: &str, fmt: &str, loc: &Locale) -> Option<NaiveDateTime
                 "ddd" => {
                     name(&mut rest, &loc.weekdays_short)?;
                 }
+                "dd" => {
+                    name(&mut rest, &loc.weekdays_min)?;
+                }
                 "X" => return Some(from_millis(num(&mut rest, 1, 12)? * 1000)),
                 "x" => return Some(from_millis(num(&mut rest, 1, 15)?)),
                 _ => return None,
@@ -415,6 +467,15 @@ pub fn parse_moment(text: &str, fmt: &str, loc: &Locale) -> Option<NaiveDateTime
     }
     if let Some(p) = pm {
         h = h % 12 + if p { 12 } else { 0 };
+    }
+    if let (Some(w), false) = (week, has_date) {
+        return locale_week_date(y, w, loc.week_start)?.and_hms_opt(h, mi, s);
+    }
+    if let (Some(w), false) = (iso_week, has_date) {
+        let jan4 = NaiveDate::from_ymd_opt(y, 1, 4)?;
+        let monday = jan4 - Duration::days(jan4.weekday().num_days_from_monday() as i64);
+        let day = monday + Duration::days((w.max(1) as i64 - 1) * 7);
+        return day.and_hms_opt(h, mi, s);
     }
     NaiveDate::from_ymd_opt(y, mo, d)?.and_hms_opt(h, mi, s)
 }
@@ -455,7 +516,10 @@ pub fn parse_iso(text: &str) -> Option<NaiveDateTime> {
     let sec = it.next().unwrap_or("0");
     let (s, frac) = sec.split_once('.').unwrap_or((sec, "0"));
     let s: u32 = s.parse().ok()?;
-    let ms: u32 = format!("{:0<3}", &frac[..frac.len().min(3)]).parse().ok()?;
+    // Take up to three *characters*: slicing bytes would panic on input like
+    // "10:00:00.é", which arrives from notes and scripts.
+    let frac: String = frac.chars().take(3).collect();
+    let ms: u32 = format!("{frac:0<3}").parse().ok()?;
     let naive = date.and_hms_milli_opt(h, mi, s, ms)?;
     match zone_part {
         None => Some(naive),
@@ -562,6 +626,41 @@ mod tests {
         assert_eq!(parse_iso("2026-10-21T10:00"), Some(dt("2026-10-21T10:00:00")));
         assert!(parse_iso("2026-13-01").is_none());
         assert!(parse_iso("hello").is_none());
+        // malformed fractions must not panic mid-character
+        assert!(parse_iso("2026-01-01T10:00:00.éé").is_none());
+        assert_eq!(parse_iso("2026-01-01T10:00:00.5"), Some(dt("2026-01-01T10:00:00.500")));
+    }
+
+    #[test]
+    fn a_semana_tem_o_mesmo_numero_nos_dois_lados_do_ano() {
+        // Dec 28 2025 through Jan 3 2026 is one week; moment calls it week 1
+        // of 2026 (`gggg`), so a weekly note does not split at New Year.
+        for day in ["2025-12-28", "2025-12-31", "2026-01-01", "2026-01-03"] {
+            assert_eq!(format_moment(dt(day), "gggg-[W]ww", &EN), "2026-W01", "{day}");
+        }
+        assert_eq!(format_moment(dt("2026-01-04"), "gggg-[W]ww", &EN), "2026-W02");
+        // and further into the year the locale week still matches
+        assert_eq!(format_moment(dt("2026-10-21"), "gggg-[W]ww", &EN), "2026-W43");
+    }
+
+    #[test]
+    fn a_semana_volta_do_nome_para_a_data() {
+        // the name of a week parses back to the week's first day (Sunday)
+        let name = format_moment(dt("2026-01-01"), "gggg-[W]ww", &EN);
+        assert_eq!(name, "2026-W01");
+        assert_eq!(parse_moment(&name, "gggg-[W]ww", &EN), Some(dt("2025-12-28")));
+        let name = format_moment(dt("2026-10-21"), "gggg-[W]ww", &EN);
+        assert_eq!(parse_moment(&name, "gggg-[W]ww", &EN), Some(dt("2026-10-18")));
+        // ISO weeks round-trip to Monday
+        let name = format_moment(dt("2026-10-21"), "GGGG-[W]WW", &EN);
+        assert_eq!(name, "2026-W43");
+        assert_eq!(parse_moment(&name, "GGGG-[W]WW", &EN), Some(dt("2026-10-19")));
+    }
+
+    #[test]
+    fn o_dia_da_semana_abreviado_volta() {
+        // `dd` is the narrow weekday name (moment), "4ª" for a Wednesday in PT
+        assert_eq!(parse_moment("4ª 21/10/2026", "dd DD/MM/YYYY", &PT), Some(dt("2026-10-21")));
     }
 
     #[test]

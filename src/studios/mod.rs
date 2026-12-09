@@ -12,7 +12,9 @@ pub mod dev;
 pub mod download;
 pub mod home;
 pub mod lace;
+pub mod light;
 pub mod literature;
+pub mod model;
 pub mod print;
 pub mod visual;
 
@@ -85,6 +87,7 @@ pub struct Studio {
     pub work: Option<String>,
     pub new_work: Option<NewWork>,
     pub visual: visual::Visual,
+    pub model: model::Model,
     pub lace: lace::Lace,
     pub literature: literature::Literature,
     pub cinema: cinema::Cinema,
@@ -96,6 +99,8 @@ pub struct Studio {
     /// The registry changed and must be written before the frame ends.
     pub works_dirty: bool,
     pub toast: Option<String>,
+    /// The header's vault button was pressed: show the vault picker.
+    pub switch_vault: bool,
 }
 
 impl Studio {
@@ -106,6 +111,7 @@ impl Studio {
             work: None,
             new_work: None,
             visual: visual::Visual::default(),
+            model: model::Model::default(),
             lace: lace::Lace::default(),
             literature: literature::Literature::default(),
             cinema: cinema::Cinema::default(),
@@ -115,23 +121,37 @@ impl Studio {
             pending_asset: None,
             works_dirty: false,
             toast: None,
+            switch_vault: false,
         };
         st.refresh(root);
         if let Ok(tab) = std::env::var("TECHNE_VISUAL_TAB") {
-            st.visual.tab = match tab.as_str() {
-                "3d" | "model" => visual::Tab::Model,
-                "mesh" | "malha" => visual::Tab::Mesh,
-                "light" | "luz" => visual::Tab::Light,
-                "renda" | "lace" => visual::Tab::Lace,
-                "print" | "retícula" | "retinula" => visual::Tab::Print,
-                _ => visual::Tab::Studio,
-            };
+            match tab.as_str() {
+                "3d" | "model" | "mesh" | "malha" => st.visual.tab = visual::Tab::Model,
+                "renda" | "lace" => {
+                    st.visual.tab = visual::Tab::Paint;
+                    st.visual.tool = Some(visual::Tool::Lace);
+                }
+                "print" | "retícula" | "retinula" => {
+                    st.visual.tab = visual::Tab::Paint;
+                    st.visual.tool = Some(visual::Tool::Print);
+                }
+                "materiais" | "materials" => {
+                    st.visual.tab = visual::Tab::Paint;
+                    st.visual.tool = Some(visual::Tool::Materials);
+                }
+                _ => st.visual.tab = visual::Tab::Paint,
+            }
         }
         if let Ok(view) = std::env::var("TECHNE_LACE_VIEW") {
             st.lace.view = match view.as_str() {
                 "plano" | "plan" | "2d" => lace::View::Plan,
+                "arte" | "art" | "desenho" => lace::View::Art,
                 _ => lace::View::ThreeD,
             };
+        }
+        if let Ok(path) = std::env::var("TECHNE_LACE_ART") {
+            st.lace.pending_art = Some(std::path::PathBuf::from(path));
+            st.lace.view = lace::View::Art;
         }
         if let Ok(style) = std::env::var("TECHNE_LACE_STYLE") {
             let key = style.to_lowercase().replace('é', "e").replace('ç', "c");
@@ -147,6 +167,7 @@ impl Studio {
             };
             if let Some(style) = picked {
                 st.lace.spec = techne_core::lace::LaceSpec::preset(style);
+                st.lace.name = techne_core::techne::slug(style.label());
                 st.lace.dirty = true;
                 st.lace.doc = None;
             }
@@ -169,9 +190,6 @@ impl Studio {
 
     pub fn save(&mut self, root: &Path) {
         self.visual.save();
-        if self.visual.mesh_dirty {
-            self.visual.mesh_save(root);
-        }
         self.cinema.save(root);
         self.audio.save(root);
         self.dev.save(root);
@@ -215,32 +233,26 @@ impl Studio {
                 Some(Asset::new(craft, rel, title, "manuscrito"))
             }
             Craft::Visual => {
-                if self.visual.tab == visual::Tab::Lace {
+                if self.visual.tool == Some(visual::Tool::Lace) {
                     if let Some(rel) = self.lace.rel.clone() {
                         let title = rel.rsplit('/').next().unwrap_or(&rel).trim_end_matches(".obj").to_string();
                         return Some(Asset::new(craft, rel, title, "renda 3D"));
                     }
                 }
-                if self.visual.tab == visual::Tab::Mesh {
-                    if let Some(rel) = self.visual.mesh_rel.clone() {
-                        let title = rel.rsplit('/').next().unwrap_or(&rel).trim_end_matches(".obj").to_string();
-                        return Some(Asset::new(craft, rel, title, "malha 3D"));
-                    }
-                }
-                let model = || {
-                    let rel = self.visual.model_rel.clone()?;
-                    let title = rel.rsplit('/').next().unwrap_or(&rel).trim_end_matches(".glb").to_string();
-                    Some(Asset::new(craft, rel, title, "modelo 3D"))
-                };
                 if self.visual.tab == visual::Tab::Model {
-                    if let Some(a) = model() {
-                        return Some(a);
+                    if let Some(rel) = self.model.rel.clone() {
+                        let title = rel.rsplit('/').next().unwrap_or(&rel).trim_end_matches(".tmodel").to_string();
+                        return Some(Asset::new(craft, rel, title, "modelo 3D"));
                     }
                 }
                 if let Some(rel) = self.visual.path.clone() {
                     return Some(Asset::new(craft, rel.clone(), self.visual.title(), "storyboard"));
                 }
-                model()
+                if let Some(rel) = self.model.rel.clone() {
+                    let title = rel.rsplit('/').next().unwrap_or(&rel).trim_end_matches(".tmodel").to_string();
+                    return Some(Asset::new(craft, rel, title, "modelo 3D"));
+                }
+                None
             }
             Craft::Cinema => {
                 let rel = self.cinema.rel.clone()?;
@@ -249,6 +261,17 @@ impl Studio {
                 Some(Asset::new(craft, path, self.cinema.comp.name.clone(), "montagem"))
             }
             Craft::Audio => {
+                if let Some(sess) = &self.audio.session {
+                    let title = if sess.name.is_empty() { "sessão".to_string() } else { sess.name.clone() };
+                    let path = self
+                        .audio
+                        .session_path
+                        .as_ref()
+                        .map(|p| p.strip_prefix(root).map(|r| r.to_string_lossy().replace('\\', "/")).unwrap_or_else(|_| p.to_string_lossy().replace('\\', "/")));
+                    if let Some(path) = path {
+                        return Some(Asset::new(craft, path, title, "sessão de áudio"));
+                    }
+                }
                 let rel = self.audio.selected.clone()?;
                 let title = rel.rsplit('/').next().unwrap_or(&rel).rsplit_once('.').map(|x| x.0.to_string()).unwrap_or_else(|| rel.clone());
                 Some(Asset::new(craft, rel, title, "áudio"))
@@ -293,6 +316,7 @@ impl Default for Studio {
             work: None,
             new_work: None,
             visual: visual::Visual::default(),
+            model: model::Model::default(),
             lace: lace::Lace::default(),
             literature: literature::Literature::default(),
             cinema: cinema::Cinema::default(),
@@ -302,6 +326,7 @@ impl Default for Studio {
             pending_asset: None,
             works_dirty: false,
             toast: None,
+            switch_vault: false,
         }
     }
 }
@@ -331,6 +356,14 @@ pub fn header(app: &crate::app::App, st: &mut Studio, ui: &mut eframe::egui::Ui,
     if !subtitle.is_empty() {
         ui.add_space(10.0);
         ui.label(RichText::new(subtitle).size(11.5).color(p.faint));
+    }
+    ui.add_space(14.0);
+    if let Some(v) = app.vault.as_ref() {
+        let name = v.root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| v.root.display().to_string());
+        let tip = format!("Trocar de cofre\n{}", v.root.display());
+        if crate::kit::button(ui, Some(crate::icons::FOLDER_CLOSED), &format!("cofre · {name}"), p).on_hover_text(tip).clicked() {
+            st.switch_vault = true;
+        }
     }
     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
         let has = st.kind.craft().and_then(|c| st.asset_for(c, app.vault.as_ref()?.root.as_path())).is_some();
@@ -373,7 +406,7 @@ mod tests {
         let id = st.works.create("Obra completa", WorkKind::Film).id.clone();
         st.literature.library.selected = Some("Livros/romance.md".into());
         st.cinema.rel = Some("Filmes/curta.cinema".into());
-        st.visual.model_rel = Some("Modelos/peca.glb".into());
+        st.model.rel = Some("Modelos/peca.tmodel".into());
         st.audio.selected = Some("Audio/tema.mp3".into());
         st.dev.folder = Some(root.join("Livros"));
 
@@ -398,7 +431,7 @@ mod tests {
     #[test]
     fn a_renda_entrega_o_obj_quando_esta_salva() {
         let mut st = Studio::default();
-        st.visual.tab = visual::Tab::Lace;
+        st.visual.tool = Some(visual::Tool::Lace);
         st.lace.rel = Some("Modelos/Renda/chantilly.obj".into());
         let a = st.asset_for(Craft::Visual, Path::new("/tmp")).unwrap();
         assert_eq!(a.path, "Modelos/Renda/chantilly.obj");
@@ -407,13 +440,12 @@ mod tests {
 
     #[test]
     fn o_visual_entrega_o_modelo_3d_quando_ele_existe() {
-        let st = Studio::default();
-        let mut st = st;
+        let mut st = Studio::default();
         st.visual.path = Some("Storyboards/x.storyboard".into());
-        st.visual.model_rel = Some("Modelos/x.glb".into());
+        st.model.rel = Some("Modelos/x.tmodel".into());
         st.visual.tab = visual::Tab::Model;
         let a = st.asset_for(Craft::Visual, Path::new("/tmp")).unwrap();
-        assert_eq!(a.path, "Modelos/x.glb");
+        assert_eq!(a.path, "Modelos/x.tmodel");
         assert_eq!(a.role, "modelo 3D");
     }
 }

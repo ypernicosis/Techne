@@ -20,11 +20,10 @@
 
 use crate::mesh::{Mesh, Vec3};
 use serde::{Deserialize, Serialize};
+use tiny_skia::{LineCap, LineJoin, Paint, PathBuilder, Pixmap, Stroke, Transform};
 use std::collections::HashSet;
 use std::f32::consts::{PI, TAU};
 use std::fmt::Write as _;
-
-const EPS: f32 = 1e-5;
 
 /* ─────────────────────────────── vetor 2D ─────────────────────────────── */
 
@@ -61,9 +60,6 @@ impl Vec2 {
     fn rotate(self, a: f32) -> Vec2 {
         let (s, c) = a.sin_cos();
         Vec2::new(self.x * c - self.y * s, self.x * s + self.y * c)
-    }
-    fn lerp(self, o: Vec2, t: f32) -> Vec2 {
-        self.add(o.sub(self).mul(t))
     }
 }
 
@@ -1586,13 +1582,16 @@ impl LaceDoc {
     pub fn model(&self) -> LaceModel {
         let mut mesh = Mesh::default();
         let mut face_mat = Vec::new();
-        // o pano primeiro: os fios passam por cima pelo z-buffer
-        for v in &self.cloth.verts {
-            mesh.verts.push(*v);
-        }
-        for f in &self.cloth.faces {
-            mesh.faces.push(f.to_vec());
-            face_mat.push(Material::Cloth);
+        // o pano primeiro: os fios passam por cima pelo z-buffer. Sem o pano, o
+        // OBJ sai só com os fios, que é o que se quer ao vestir um personagem.
+        if self.spec.show_cloth {
+            for v in &self.cloth.verts {
+                mesh.verts.push(*v);
+            }
+            for f in &self.cloth.faces {
+                mesh.faces.push(f.to_vec());
+                face_mat.push(Material::Cloth);
+            }
         }
         for t in &self.threads {
             add_tube(&mut mesh, &mut face_mat, t, self.spec.sides.max(3) as usize);
@@ -1763,10 +1762,13 @@ pub fn to_svg(doc: &LaceDoc) -> String {
     let _ = writeln!(s, r#"<svg xmlns="http://www.w3.org/2000/svg" width="{:.2}mm" height="{:.2}mm" viewBox="{:.2} {:.2} {:.2} {:.2}">"#, w + margin * 2.0, h + margin * 2.0, -margin, -margin, w + margin * 2.0, h + margin * 2.0);
     let _ = writeln!(s, "<title>renda {} — techne</title>", spec.style.label());
     let _ = writeln!(s, "<desc>{} · motivo {} · fundo {} · semente {}</desc>", spec.style.label(), spec.motif.label(), spec.ground.label(), spec.seed);
-    let cloth = css(rgb(spec.cloth_color));
-    let _ = writeln!(s, r#"<rect x="0" y="0" width="{w:.3}" height="{h:.3}" fill="{cloth}" opacity="0.20"/>"#);
+    // papel e pano: o SVG é uma folha de padrão, com tinta escura legível
+    let paper = "#f7f4ec";
+    let cloth_tint = css(mix_color(rgb(spec.cloth_color), [0.97, 0.95, 0.90], 0.86));
+    let _ = writeln!(s, r#"<rect x="{:.2}" y="{:.2}" width="{:.2}" height="{:.2}" fill="{paper}"/>"#, -margin, -margin, w + margin * 2.0, h + margin * 2.0);
+    let _ = writeln!(s, r#"<rect x="0" y="0" width="{w:.3}" height="{h:.3}" fill="{cloth_tint}"/>"#);
     // borda do pano
-    let _ = writeln!(s, r#"<rect x="0" y="0" width="{w:.3}" height="{h:.3}" fill="none" stroke="{cloth}" stroke-opacity="0.55" stroke-width="0.18"/>"#);
+    let _ = writeln!(s, r##"<rect x="0" y="0" width="{w:.3}" height="{h:.3}" fill="none" stroke="#9b9486" stroke-opacity="0.65" stroke-width="0.18"/>"##);
     for m in Material::ALL {
         if m == Material::Cloth {
             continue;
@@ -1775,7 +1777,8 @@ pub fn to_svg(doc: &LaceDoc) -> String {
         if threads.is_empty() {
             continue;
         }
-        let color = css(material_color(spec, m));
+        let ink = mix_color(material_color(spec, m), [0.08, 0.075, 0.065], 0.72);
+        let color = css(ink);
         let width = match m {
             Material::Ground => spec.thread_mm,
             Material::Motif => spec.thread_mm * 0.9,
@@ -1786,7 +1789,16 @@ pub fn to_svg(doc: &LaceDoc) -> String {
             Material::Stitch => spec.thread_mm * 0.7,
             Material::Cloth => 0.1,
         };
-        let _ = writeln!(s, r#"<g id="{}" fill="none" stroke="{}" stroke-width="{:.3}" stroke-linecap="round" stroke-linejoin="round">"#, m.id(), color, width.max(0.05));
+        let opacity = match m {
+            Material::Ground => 0.55,
+            Material::Stitch => 0.70,
+            Material::Motif => 0.86,
+            Material::Bar => 0.90,
+            Material::Picot => 0.92,
+            Material::Hole => 0.95,
+            Material::Cordonnet | Material::Cloth => 1.0,
+        };
+        let _ = writeln!(s, r#"<g id="{}" fill="none" stroke="{}" stroke-width="{:.3}" stroke-opacity="{:.2}" stroke-linecap="round" stroke-linejoin="round">"#, m.id(), color, width.max(0.05), opacity);
         for t in threads {
             if t.pts.len() < 2 {
                 continue;
@@ -1943,6 +1955,317 @@ pub const CLOTH_COLORS: [(&str, [u8; 3]); 6] = [
     ("carvão", [26, 27, 30]),
     ("vinho", [56, 24, 30]),
 ];
+
+
+
+/// Deforma a textura de renda para acompanhar uma dobra desenhada em 2D:
+/// rotação e um deslocamento senoidal (a "dobra") antes da amostragem.
+pub fn warp_pattern_2d(
+    src: &[u8],
+    sw: u32,
+    sh: u32,
+    out_w: u32,
+    out_h: u32,
+    rotation: f32,
+    fold: f32,
+    freq: f32,
+    phase: f32,
+) -> Vec<u8> {
+    let mut out = vec![0u8; (out_w.max(1) * out_h.max(1) * 4) as usize];
+    if sw == 0 || sh == 0 {
+        return out;
+    }
+    let (sin_r, cos_r) = rotation.sin_cos();
+    for y in 0..out_h {
+        for x in 0..out_w {
+            let u = (x as f32 + 0.5) / out_w as f32 - 0.5;
+            let v = (y as f32 + 0.5) / out_h as f32 - 0.5;
+            let mut uu = u * cos_r - v * sin_r;
+            let mut vv = u * sin_r + v * cos_r;
+            let wave = (vv * freq * TAU + phase).sin();
+            uu += fold * wave;
+            vv += fold * 0.35 * (uu * freq * TAU * 1.3 + phase * 0.7).cos();
+            let sx = (uu + 0.5) * sw as f32;
+            let sy = (vv + 0.5) * sh as f32;
+            if sx < 0.0 || sy < 0.0 || sx >= sw as f32 || sy >= sh as f32 {
+                continue;
+            }
+            let s = sample_rgba(src, sw, sh, sx, sy);
+            let i = ((y * out_w + x) * 4) as usize;
+            out[i] = (s[0] * 255.0) as u8;
+            out[i + 1] = (s[1] * 255.0) as u8;
+            out[i + 2] = (s[2] * 255.0) as u8;
+            out[i + 3] = (s[3] * 255.0) as u8;
+        }
+    }
+    out
+}
+
+/* ─────────────────── a renda como imagem 2D (com alfa) ────────────────── */
+
+fn pattern_bounds(doc: &LaceDoc) -> (Vec2, Vec2) {
+    let mut lo = Vec2::new(f32::MAX, f32::MAX);
+    let mut hi = Vec2::new(f32::MIN, f32::MIN);
+    for t in &doc.pattern.threads {
+        for p in &t.pts {
+            lo.x = lo.x.min(p.x);
+            lo.y = lo.y.min(p.y);
+            hi.x = hi.x.max(p.x);
+            hi.y = hi.y.max(p.y);
+        }
+    }
+    if lo.x == f32::MAX {
+        (Vec2::new(0.0, 0.0), Vec2::new(1.0, 1.0))
+    } else {
+        (lo, hi)
+    }
+}
+
+fn thread_alpha(kind: ThreadKind) -> u8 {
+    match kind {
+        ThreadKind::Ground => 145,
+        ThreadKind::Stitch => 180,
+        ThreadKind::Motif => 220,
+        ThreadKind::Cordonnet => 255,
+        ThreadKind::Bar => 230,
+        ThreadKind::Picot => 235,
+        ThreadKind::HoleRing => 242,
+    }
+}
+
+/// Rasteriza o rapport plano sobre fundo transparente, pronto para ser
+/// aplicado a um desenho (ou usado como textura/decal no 3D).
+pub fn render_pattern_rgba(doc: &LaceDoc, max_w: u32, max_h: u32) -> (Vec<u8>, u32, u32) {
+    let (lo, hi) = pattern_bounds(doc);
+    let pad = 1.6;
+    let span_w = (hi.x - lo.x + pad * 2.0).max(1.0);
+    let span_h = (hi.y - lo.y + pad * 2.0).max(1.0);
+    let max_w = max_w.max(8);
+    let max_h = max_h.max(8);
+    let scale = (max_w as f32 / span_w).min(max_h as f32 / span_h);
+    let w = ((span_w * scale).ceil() as u32).max(2).min(max_w);
+    let h = ((span_h * scale).ceil() as u32).max(2).min(max_h);
+    let ox = (w as f32 - span_w * scale) * 0.5;
+    let oy = (h as f32 - span_h * scale) * 0.5;
+    let map = |p: Vec2| {
+        (
+            ox + (p.x - lo.x + pad) * scale,
+            h as f32 - (oy + (p.y - lo.y + pad) * scale),
+        )
+    };
+    let Some(mut pixmap) = Pixmap::new(w, h) else {
+        return (vec![0; 4], 1, 1);
+    };
+    for t in &doc.pattern.threads {
+        if t.pts.len() < 2 {
+            continue;
+        }
+        let mut pb = PathBuilder::new();
+        let (x0, y0) = map(t.pts[0]);
+        pb.move_to(x0, y0);
+        for q in t.pts.iter().skip(1) {
+            let (x, y) = map(*q);
+            pb.line_to(x, y);
+        }
+        if t.closed {
+            pb.close();
+        }
+        let Some(path) = pb.finish() else { continue };
+        let c = material_color(&doc.spec, Material::from_thread(t.kind));
+        let mut paint = Paint::default();
+        paint.set_color_rgba8(
+            (c[0] * 255.0).clamp(0.0, 255.0) as u8,
+            (c[1] * 255.0).clamp(0.0, 255.0) as u8,
+            (c[2] * 255.0).clamp(0.0, 255.0) as u8,
+            thread_alpha(t.kind),
+        );
+        paint.anti_alias = true;
+        let stroke = Stroke {
+            width: (doc.spec.thread_radius(t.kind) * 2.0 * scale).max(0.45),
+            line_cap: LineCap::Round,
+            line_join: LineJoin::Round,
+            miter_limit: 4.0,
+            dash: None,
+        };
+        pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+    }
+    let mut rgba = pixmap.data().to_vec();
+    // tiny-skia guarda alfa pré-multiplicado; o composto e o PNG querem reto.
+    for px in rgba.chunks_exact_mut(4) {
+        let a = px[3] as u32;
+        if a > 0 && a < 255 {
+            px[0] = ((px[0] as u32 * 255) / a).min(255) as u8;
+            px[1] = ((px[1] as u32 * 255) / a).min(255) as u8;
+            px[2] = ((px[2] as u32 * 255) / a).min(255) as u8;
+        }
+    }
+    (rgba, w, h)
+}
+
+/// Resolve um sistema 8×8 por eliminação de Gauss.
+fn solve8(mut a: [[f64; 8]; 8], mut b: [f64; 8]) -> Option<[f64; 8]> {
+    for col in 0..8 {
+        let mut pivot = col;
+        let mut best = a[col][col].abs();
+        for r in col + 1..8 {
+            if a[r][col].abs() > best {
+                best = a[r][col].abs();
+                pivot = r;
+            }
+        }
+        if best < 1e-12 {
+            return None;
+        }
+        if pivot != col {
+            a.swap(col, pivot);
+            b.swap(col, pivot);
+        }
+        let div = a[col][col];
+        for k in col..8 {
+            a[col][k] /= div;
+        }
+        b[col] /= div;
+        for r in 0..8 {
+            if r == col {
+                continue;
+            }
+            let f = a[r][col];
+            if f.abs() < 1e-15 {
+                continue;
+            }
+            for k in col..8 {
+                a[r][k] -= f * a[col][k];
+            }
+            b[r] -= f * b[col];
+        }
+    }
+    Some(b)
+}
+
+/// Homografia que leva um ponto do destino (quad na arte) para a textura.
+fn homography(dst: [[f64; 2]; 4], src: [[f64; 2]; 4]) -> Option<[f64; 9]> {
+    let mut a = [[0.0f64; 8]; 8];
+    let mut b = [0.0f64; 8];
+    for i in 0..4 {
+        let (x, y) = (dst[i][0], dst[i][1]);
+        let (u, v) = (src[i][0], src[i][1]);
+        a[i * 2] = [x, y, 1.0, 0.0, 0.0, 0.0, -x * u, -y * u];
+        b[i * 2] = u;
+        a[i * 2 + 1] = [0.0, 0.0, 0.0, x, y, 1.0, -x * v, -y * v];
+        b[i * 2 + 1] = v;
+    }
+    let s = solve8(a, b)?;
+    Some([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], 1.0])
+}
+
+fn sample_rgba(img: &[u8], w: u32, h: u32, u: f32, v: f32) -> [f32; 4] {
+    let x = u.clamp(0.0, (w.saturating_sub(1)) as f32);
+    let y = v.clamp(0.0, (h.saturating_sub(1)) as f32);
+    let x0 = x.floor() as u32;
+    let y0 = y.floor() as u32;
+    let x1 = (x0 + 1).min(w.saturating_sub(1));
+    let y1 = (y0 + 1).min(h.saturating_sub(1));
+    let fx = x - x0 as f32;
+    let fy = y - y0 as f32;
+    let px = |xx: u32, yy: u32| {
+        let i = ((yy * w + xx) * 4) as usize;
+        [
+            img[i] as f32 / 255.0,
+            img[i + 1] as f32 / 255.0,
+            img[i + 2] as f32 / 255.0,
+            img[i + 3] as f32 / 255.0,
+        ]
+    };
+    let a = px(x0, y0);
+    let b = px(x1, y0);
+    let c = px(x0, y1);
+    let d = px(x1, y1);
+    let mut out = [0.0; 4];
+    for k in 0..4 {
+        let top = a[k] + (b[k] - a[k]) * fx;
+        let bot = c[k] + (d[k] - c[k]) * fx;
+        out[k] = top + (bot - top) * fy;
+    }
+    out
+}
+
+/// Compõe a textura de renda num quadrilátero da arte (coordenadas em pixels).
+/// `transparent = true` devolve só a sobreposição com alfa; `false` devolve o
+/// desenho com a renda por cima.
+pub fn composite_warped(
+    background: &[u8],
+    bw: u32,
+    bh: u32,
+    lace: &[u8],
+    lw: u32,
+    lh: u32,
+    quad: &[[f32; 2]; 4],
+    opacity: f32,
+    transparent: bool,
+) -> Vec<u8> {
+    let mut out = if transparent {
+        vec![0u8; (bw * bh * 4) as usize]
+    } else {
+        background.to_vec()
+    };
+    if bw == 0 || bh == 0 || lw == 0 || lh == 0 {
+        return out;
+    }
+    let dst = quad.map(|q| [q[0] as f64, q[1] as f64]);
+    let src = [[0.0, 0.0], [lw as f64, 0.0], [lw as f64, lh as f64], [0.0, lh as f64]];
+    let Some(h) = homography(dst, src) else { return out };
+    let opacity = opacity.clamp(0.0, 1.0);
+    let minx = quad.iter().map(|q| q[0]).fold(f32::MAX, f32::min).floor().max(0.0) as u32;
+    let miny = quad.iter().map(|q| q[1]).fold(f32::MAX, f32::min).floor().max(0.0) as u32;
+    let maxx = quad.iter().map(|q| q[0]).fold(f32::MIN, f32::max).ceil().min(bw as f32 - 1.0) as u32;
+    let maxy = quad.iter().map(|q| q[1]).fold(f32::MIN, f32::max).ceil().min(bh as f32 - 1.0) as u32;
+    if minx > maxx || miny > maxy {
+        return out;
+    }
+    for y in miny..=maxy {
+        for x in minx..=maxx {
+            let px = x as f64 + 0.5;
+            let py = y as f64 + 0.5;
+            let den = h[6] * px + h[7] * py + h[8];
+            if den.abs() < 1e-9 {
+                continue;
+            }
+            let u = (h[0] * px + h[1] * py + h[2]) / den;
+            let v = (h[3] * px + h[4] * py + h[5]) / den;
+            if u < 0.0 || v < 0.0 || u >= lw as f64 || v >= lh as f64 {
+                continue;
+            }
+            let s = sample_rgba(lace, lw, lh, u as f32, v as f32);
+            let a = (s[3] * opacity).clamp(0.0, 1.0);
+            if a <= 0.002 {
+                continue;
+            }
+            let i = ((y * bw + x) * 4) as usize;
+            if transparent {
+                out[i] = (s[0] * 255.0) as u8;
+                out[i + 1] = (s[1] * 255.0) as u8;
+                out[i + 2] = (s[2] * 255.0) as u8;
+                out[i + 3] = (a * 255.0) as u8;
+            } else {
+                out[i] = ((s[0] * a + (out[i] as f32 / 255.0) * (1.0 - a)) * 255.0).clamp(0.0, 255.0) as u8;
+                out[i + 1] = ((s[1] * a + (out[i + 1] as f32 / 255.0) * (1.0 - a)) * 255.0).clamp(0.0, 255.0) as u8;
+                out[i + 2] = ((s[2] * a + (out[i + 2] as f32 / 255.0) * (1.0 - a)) * 255.0).clamp(0.0, 255.0) as u8;
+                out[i + 3] = 255;
+            }
+        }
+    }
+    out
+}
+
+/// Só a renda deformada, sobre fundo transparente, para colar em qualquer app.
+pub fn warp_lace_overlay(lace: &[u8], lw: u32, lh: u32, out_w: u32, out_h: u32, quad: &[[f32; 2]; 4], opacity: f32) -> Vec<u8> {
+    composite_warped(&vec![0u8; (out_w * out_h * 4) as usize], out_w, out_h, lace, lw, lh, quad, opacity, true)
+}
+
+/// A renda composta sobre o desenho do personagem.
+pub fn composite_on_drawing(bg: &[u8], bw: u32, bh: u32, lace: &[u8], lw: u32, lh: u32, quad: &[[f32; 2]; 4], opacity: f32) -> Vec<u8> {
+    composite_warped(bg, bw, bh, lace, lw, lh, quad, opacity, false)
+}
 
 #[cfg(test)]
 mod tests {
@@ -2142,5 +2465,55 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn a_textura_plana_tem_alfa_e_fios() {
+        let doc = LaceDoc::build(&LaceSpec::preset(Style::Guipure));
+        let (img, w, h) = render_pattern_rgba(&doc, 240, 320);
+        assert!(w > 20 && h > 20);
+        assert_eq!(img.len(), (w * h * 4) as usize);
+        assert!(img.chunks_exact(4).any(|p| p[3] == 255), "fio opaco");
+        assert!(img.chunks_exact(4).any(|p| p[3] == 0), "fundo transparente");
+    }
+
+    #[test]
+    fn a_renda_assenta_no_quadrilatero_da_arte() {
+        let bg = [0u8, 0, 255, 255].repeat(40 * 40);
+        let lace = [255u8, 0, 0, 255].repeat(8 * 8);
+        let quad = [[8.0f32, 8.0], [32.0, 8.0], [32.0, 24.0], [8.0, 24.0]];
+        let out = composite_on_drawing(&bg, 40, 40, &lace, 8, 8, &quad, 1.0);
+        let at = |x: usize, y: usize| {
+            let i = (y * 40 + x) * 4;
+            [out[i], out[i + 1], out[i + 2]]
+        };
+        assert_eq!(at(20, 16), [255, 0, 0], "o meio recebe a renda");
+        assert_eq!(at(1, 1), [0, 0, 255], "fora do quadrilátero fica o desenho");
+        let overlay = warp_lace_overlay(&lace, 8, 8, 40, 40, &quad, 1.0);
+        assert_eq!(overlay[(16 * 40 + 20) * 4 + 3], 255);
+        assert_eq!(overlay[(1 * 40 + 1) * 4 + 3], 0);
+    }
+
+    #[test]
+    fn sem_pano_o_obj_sai_so_com_os_fios() {
+        let mut spec = LaceSpec::preset(Style::Guipure);
+        spec.show_cloth = false;
+        let doc = LaceDoc::build(&spec);
+        let model = doc.model();
+        assert!(!model.face_mat.contains(&Material::Cloth));
+        assert!(model.face_mat.contains(&Material::Cordonnet));
+        assert!(model.mesh.faces.len() > 1_000);
+        assert!(model.to_obj("so_fio").contains("# techne"));
+    }
+
+    #[test]
+    fn a_dobra_2d_desloca_a_textura_sem_sumir() {
+        let src = [220u8, 40, 60, 255].repeat(8 * 8);
+        let flat = warp_pattern_2d(&src, 8, 8, 16, 16, 0.0, 0.0, 1.0, 0.0);
+        assert!(flat.chunks_exact(4).all(|p| p[3] == 255));
+        assert_eq!(&flat[0..3], &[220, 40, 60]);
+        let bent = warp_pattern_2d(&src, 8, 8, 16, 16, 0.2, 0.12, 1.5, 0.7);
+        assert!(bent.chunks_exact(4).any(|p| p[3] == 0), "as bordas giradas ficam vazias");
+        assert!(bent.chunks_exact(4).any(|p| p[3] == 255), "o miolo continua");
+    }
+
 }
 

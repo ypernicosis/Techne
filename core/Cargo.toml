@@ -15,6 +15,7 @@ ort-bundled = ["vision", "ort/download-binaries", "ort/tls-native"]
 ort-dynamic = ["vision", "ort/load-dynamic"]
 
 [dependencies]
+motor = { path = "../motor" }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 serde_yaml = "0.9"
@@ -47,6 +48,8 @@ ab_glyph = "0.2"
 psd = "0.3"
 subsetter = "0.2"
 rquickjs = { version = "0.9", default-features = false, features = ["classes", "properties"] }
+# Audio plugin hosting: VST3 everywhere; Audio Unit on Apple. Pure Rust bindings.
+truce-rack = { version = "1.1.5", default-features = false, features = ["vst3", "au"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

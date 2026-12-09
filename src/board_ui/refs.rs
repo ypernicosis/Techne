@@ -208,6 +208,19 @@ impl BoardEditor {
         }
     }
 
+    /// A PNG made by another tool (the lace generator, a render) lands in the
+    /// storyboard's reference shelf, ready to trace or place.
+    pub fn add_material_png(&mut self, name: &str, bytes: Vec<u8>, from: &str) {
+        self.add_reference_bytes(name, "png", bytes, from);
+    }
+
+    /// Put the current reference on the frame as a picture layer.
+    pub fn place_current_reference(&mut self) {
+        if let Some((_, r)) = self.shown_ref() {
+            self.place(&r, false);
+        }
+    }
+
     fn add_files(&mut self) {
         let Some(files) = rfd::FileDialog::new().add_filter("Imagens", &["png", "jpg", "jpeg", "webp", "gif"]).pick_files() else { return };
         for f in files {

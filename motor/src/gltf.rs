@@ -9,6 +9,11 @@ use std::collections::HashMap;
 
 use super::math::{quat_slerp, v3, M4, V3};
 
+#[inline]
+fn num(v: &Value) -> f32 {
+    v.as_f64().unwrap_or(0.0) as f32
+}
+
 #[derive(Clone, Debug)]
 pub struct Node {
     pub name: String,
@@ -178,17 +183,17 @@ impl Glb {
             .map(|n| Node {
                 name: n["name"].as_str().unwrap_or("").to_string(),
                 children: n["children"].as_array().map(|c| c.iter().filter_map(|x| x.as_u64()).map(|x| x as usize).collect()).unwrap_or_default(),
-                t: n["translation"].as_array().map(|a| v3(a[0].as_f64()? as f32, a[1].as_f64()? as f32, a[2].as_f64()? as f32)).unwrap_or(v3(0.0, 0.0, 0.0)),
-                r: n["rotation"].as_array().map(|a| [a[0].as_f64()? as f32, a[1].as_f64()? as f32, a[2].as_f64()? as f32, a[3].as_f64()? as f32]).unwrap_or([0.0, 0.0, 0.0, 1.0]),
-                s: n["scale"].as_array().map(|a| v3(a[0].as_f64()? as f32, a[1].as_f64()? as f32, a[2].as_f64()? as f32)).unwrap_or(v3(1.0, 1.0, 1.0)),
+                t: n["translation"].as_array().map(|a| v3(num(&a[0]), num(&a[1]), num(&a[2]))).unwrap_or(v3(0.0, 0.0, 0.0)),
+                r: n["rotation"].as_array().map(|a| [num(&a[0]), num(&a[1]), num(&a[2]), num(&a[3])]).unwrap_or([0.0, 0.0, 0.0, 1.0]),
+                s: n["scale"].as_array().map(|a| v3(num(&a[0]), num(&a[1]), num(&a[2]))).unwrap_or(v3(1.0, 1.0, 1.0)),
                 parent: None,
             })
             .collect();
-        let mut root = j["scenes"][j["scene"].as_u64().unwrap_or(0) as usize]["nodes"][0].as_u64().unwrap_or(0) as usize;
+        let root = j["scenes"][j["scene"].as_u64().unwrap_or(0) as usize]["nodes"][0].as_u64().unwrap_or(0) as usize;
         if let Some(matrix) = j["nodes"][root]["matrix"].as_array() {
             let mut m = M4::identity();
             for i in 0..16 {
-                m.m[i] = matrix[i].as_f64()? as f32;
+                m.m[i] = num(&matrix[i]);
             }
             // A root with a baked matrix is rare; keep translation/scale only.
             nodes[root].t = v3(m.m[3], m.m[7], m.m[11]);
@@ -207,8 +212,9 @@ impl Glb {
             let (v, n, _) = acc_f32(&j, bin, ib as usize);
             for i in 0..n.min(joints.len()) {
                 let mut m = M4::identity();
+                // glTF stores matrices column-major; M4 here is row-major.
                 for k in 0..16 {
-                    m.m[k] = v[i * 16 + k];
+                    m.m[(k % 4) * 4 + (k / 4)] = v[i * 16 + k];
                 }
                 ibm[i] = m;
             }
