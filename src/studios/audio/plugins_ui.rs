@@ -121,6 +121,9 @@ impl Audio {
                         if crate::kit::quiet(ui, None, "parâmetros", p).clicked() {
                             self.open_plugin_params(self.selected_track, INSTRUMENT_SLOT);
                         }
+                        if crate::kit::quiet(ui, None, "editor", p).clicked() {
+                            self.open_native_editor(self.selected_track, INSTRUMENT_SLOT);
+                        }
                         if crate::kit::quiet(ui, Some(crate::icons::TRASH_2), "", p).clicked() {
                             acts.push(Act::ClearInstrument);
                         }
@@ -157,6 +160,9 @@ impl Audio {
                         if crate::kit::quiet(ui, None, "estado", p).clicked() {
                             acts.push(Act::State(i));
                         }
+                        if crate::kit::quiet(ui, None, "editor", p).clicked() {
+                            self.open_native_editor(self.selected_track, i);
+                        }
                         if ui.add_enabled(i > 0, egui::Button::new(egui::RichText::new("↑").size(10.0))).clicked() {
                             acts.push(Act::Move(i, -1));
                         }
@@ -169,6 +175,20 @@ impl Audio {
                     });
                 });
                 ui.add_space(3.0);
+            }
+            if self.editor_target.is_some() {
+                ui.add_space(6.0);
+                egui::Frame::new().fill(crate::theme::veil(p.accent_strong, 0.08)).stroke(egui::Stroke::new(1.0, p.border)).corner_radius(6.0).inner_margin(egui::Margin::symmetric(10, 7)).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("editor nativo aberto").size(10.5).color(p.text));
+                        if crate::kit::button(ui, Some(crate::icons::SAVE), "capturar estado do editor", p).clicked() {
+                            self.capture_editor_state();
+                        }
+                        if crate::kit::quiet(ui, Some(crate::icons::X), "fechar editor", p).clicked() {
+                            self.close_native_editor();
+                        }
+                    });
+                });
             }
             ui.add_space(8.0);
             if let Some(pl) = &selected {
@@ -199,7 +219,7 @@ impl Audio {
             crate::kit::section(ui, "FL Studio", p);
             if self.fl_installed {
                 ui.label(egui::RichText::new(format!(
-                    "FL Studio encontrado · {} plugins nativos Fruity (efeitos/geradores). Eles não são VST/AU: só rodam dentro do FL. O FL Studio em si aparece na lista como AU (instrumento); selecione-o, use como instrumento e importe um .mid. Ele só soa se o projeto interno do FL já tiver um gerador/canal; o editor nativo do AU não está embutido. Para usar Fruity Limiter, Gross Beat etc., abra o FL Studio ou exporte os stems.",
+                    "FL Studio encontrado · {} plugins nativos Fruity (efeitos/geradores). Eles não são VST/AU: só rodam dentro do FL. Para usar Fruity Limiter, Gross Beat, Sytrus etc., renderize o projeto .flp abaixo: o FL renderiza no próprio motor e o WAV entra na sessão como faixa. O FL Studio AU recebe MIDI, mas um projeto vazio sai silencioso, e o editor do AU não entrega a interface neste host (só o placeholder do wrapper) — por isso o botão de editor fica bloqueado.",
                     self.fl_native.len()
                 )).size(10.5).color(p.muted));
                 let vst2 = Path::new("/Library/Audio/Plug-Ins/VST/FL Studio VSTi.vst");
@@ -210,6 +230,13 @@ impl Audio {
                     if crate::kit::quiet(ui, Some(crate::icons::EXTERNAL_LINK), "abrir FL Studio", p).clicked() {
                         let _ = open::that(path);
                     }
+                }
+                if crate::kit::button(ui, Some(crate::icons::FILE_PLUS), "renderizar projeto FL (.flp)", p).clicked() {
+                    self.render_fl_project(root);
+                }
+                if self.fl_render_job.is_some() {
+                    ui.label(egui::RichText::new("FL Studio renderizando em background…").size(10.0).color(p.accent_strong));
+                    ui.ctx().request_repaint_after(Duration::from_millis(400));
                 }
             } else {
                 ui.label(egui::RichText::new("FL Studio não está instalado nesta máquina. Plugins VST3/AU de terceiros continuam disponíveis.").size(10.5).color(p.faint));

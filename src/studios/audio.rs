@@ -6,6 +6,8 @@
 //! owns the window state and the transport; the tabs are in sibling modules.
 
 mod arrange;
+#[cfg(target_os = "macos")]
+mod au_window;
 mod beat_ui;
 mod clip_ui;
 mod mixer;
@@ -150,6 +152,11 @@ pub struct Audio {
     pub plugin_params_open: bool,
     pub plugin_notice: Option<String>,
     plugin_scanned: bool,
+    #[cfg(target_os = "macos")]
+    native_editor: Option<daw::plugin::NativeEditor>,
+    #[cfg(target_os = "macos")]
+    editor_window: Option<au_window::AuWindow>,
+    editor_target: Option<(usize, usize)>,
     pub selected_track: usize,
     pub selected_clip: Option<(usize, usize)>,
     pub zoom: f32,
@@ -177,6 +184,7 @@ pub struct Audio {
 
     // ── jobs ─────────────────────────────────────────────────────────
     import_job: Option<Receiver<Result<Imported, String>>>,
+    fl_render_job: Option<Receiver<Result<PathBuf, String>>>,
     render_job: Option<Receiver<Result<(Arc<Vec<f32>>, MixReport, bool), String>>>,
     render_progress: Option<Arc<AtomicU32>>,
     pending_play: bool,
@@ -244,6 +252,11 @@ impl Default for Audio {
             plugin_params_open: false,
             plugin_notice: None,
             plugin_scanned: false,
+            #[cfg(target_os = "macos")]
+            native_editor: None,
+            #[cfg(target_os = "macos")]
+            editor_window: None,
+            editor_target: None,
             selected_track: 0,
             selected_clip: None,
             zoom: 10.0,
@@ -267,6 +280,7 @@ impl Default for Audio {
             peaks_results: Vec::new(),
             info_cache: HashMap::new(),
             import_job: None,
+            fl_render_job: None,
             render_job: None,
             render_progress: None,
             pending_play: false,
@@ -845,6 +859,83 @@ impl Audio {
         }
     }
 
+    pub(crate) fn open_native_editor(&mut self, track: usize, slot: usize) {
+        let Some(p) = self.session.as_ref().and_then(|s| s.tracks.get(track)).and_then(|t| {
+            if slot == INSTRUMENT_SLOT { t.instrument.clone() } else { t.plugins.get(slot).cloned() }
+        }) else { return };
+        if p.is_fl_studio() {
+            self.plugin_notice = Some("O editor do FL Studio AU não entrega a interface neste host: só aparece o placeholder do wrapper. Use \"renderizar projeto FL\" para tocar os plugins nativos via FL Studio.".into());
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            self.close_native_editor();
+            let Some((window, ptr)) = au_window::AuWindow::create(&format!("{} · editor", p.name), 1100.0, 760.0) else {
+                self.plugin_notice = Some("Não consegui criar a janela do editor.".into());
+                return;
+            };
+            match daw::plugin::NativeEditor::open(&p, ptr, 2.0) {
+                Ok(mut editor) => {
+                    let (w, h) = editor.size().unwrap_or((1080, 720));
+                    editor.set_size(w, h);
+                    window.set_size(w as f32 + 20.0, h as f32 + 40.0);
+                    window.show();
+                    self.native_editor = Some(editor);
+                    self.editor_window = Some(window);
+                    self.editor_target = Some((track, slot));
+                    self.plugin_notice = Some(format!("Editor de {} aberto numa janela separada.", p.name));
+                }
+                Err(e) => {
+                    window.close();
+                    self.plugin_notice = Some(e);
+                }
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (track, slot, p);
+            self.plugin_notice = Some("Editor nativo AU só existe no macOS.".into());
+        }
+    }
+
+    pub(crate) fn close_native_editor(&mut self) {
+        #[cfg(target_os = "macos")]
+        {
+            if let Some(mut e) = self.native_editor.take() {
+                e.close();
+            }
+            if let Some(w) = self.editor_window.take() {
+                w.close();
+            }
+        }
+        self.editor_target = None;
+    }
+
+    pub(crate) fn capture_editor_state(&mut self) {
+        #[cfg(target_os = "macos")]
+        if let (Some(mut ed), Some((track, slot))) = (self.native_editor.take(), self.editor_target) {
+            match ed.save_state() {
+                Ok(state) => {
+                    let n = state.len();
+                    if let Some(t) = self.session.as_mut().and_then(|s| s.tracks.get_mut(track)) {
+                        let p = if slot == INSTRUMENT_SLOT { t.instrument.as_mut() } else { t.plugins.get_mut(slot) };
+                        if let Some(p) = p {
+                            p.state = state;
+                            self.dirty = true;
+                            self.plugin_notice = Some(format!("Estado do editor salvo ({n} bytes)."));
+                        }
+                    }
+                    // keep the editor alive after the state snapshot
+                    self.native_editor = Some(ed);
+                }
+                Err(e) => {
+                    self.native_editor = Some(ed);
+                    self.plugin_notice = Some(e);
+                }
+            }
+        }
+    }
+
     pub(crate) fn capture_plugin_state(&mut self, track: usize, slot: usize) {
         let Some(p) = self.session.as_ref().and_then(|s| s.tracks.get(track)).and_then(|t| {
             if slot == INSTRUMENT_SLOT { t.instrument.clone() } else { t.plugins.get(slot).cloned() }
@@ -858,6 +949,80 @@ impl Audio {
         std::thread::spawn(move || {
             let r = daw::plugin::capture_state(&p).map(|state| (track, slot, state));
             let _ = tx.send(r);
+        });
+    }
+
+    pub(crate) fn render_fl_project(&mut self, root: &Path) {
+        if self.fl_render_job.is_some() {
+            return;
+        }
+        let Some(flp) = rfd::FileDialog::new().add_filter("Projeto FL Studio", &["flp"]).pick_file() else { return };
+        self.start_fl_render(root, flp);
+    }
+
+    pub(crate) fn start_fl_render(&mut self, root: &Path, flp: PathBuf) {
+        if self.fl_render_job.is_some() {
+            return;
+        }
+        let Some(app) = daw::plugin::fl_studio_path() else {
+            self.plugin_notice = Some("FL Studio não está instalado.".into());
+            return;
+        };
+        let running = std::process::Command::new("pgrep").args(["-x", "OsxFL"]).output().map(|o| !o.stdout.is_empty()).unwrap_or(false);
+        if running {
+            self.plugin_notice = Some("Feche o FL Studio antes de renderizar um projeto.".into());
+            return;
+        }
+        let dest = root.join("Áudio/FL Studio");
+        let temp = root.join(".obsidian/techne/fl-render");
+        let _ = std::fs::remove_dir_all(&temp);
+        if let Err(e) = std::fs::create_dir_all(&dest).and_then(|_| std::fs::create_dir_all(&temp)) {
+            self.plugin_notice = Some(e.to_string());
+            return;
+        }
+        let stem = flp.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "projeto".into());
+        let out = dest.join(format!("{stem}.wav"));
+        let out_tmp = temp.join(format!("{stem}.wav"));
+        let _ = std::fs::remove_file(&out);
+        self.plugin_notice = Some(format!("Renderizando {stem}.flp no FL Studio…"));
+        let (tx, rx) = mpsc::channel();
+        self.fl_render_job = Some(rx);
+        std::thread::spawn(move || {
+            let result = (|| {
+                let status = std::process::Command::new("open")
+                    .arg(&app)
+                    .arg("--args")
+                    .arg("-R")
+                    .arg("-Ewav")
+                    .arg(format!("-O{}", temp.display()))
+                    .arg(&flp)
+                    .status()
+                    .map_err(|e| format!("abrir FL Studio: {e}"))?;
+                if !status.success() {
+                    return Err("open não conseguiu iniciar o FL Studio".to_string());
+                }
+                let deadline = Instant::now() + Duration::from_secs(900);
+                let mut last_len = 0u64;
+                let mut stable = 0;
+                while Instant::now() < deadline {
+                    if let Ok(m) = std::fs::metadata(&out_tmp) {
+                        if m.len() > 0 && m.len() == last_len {
+                            stable += 1;
+                            if stable >= 3 {
+                                std::fs::copy(&out_tmp, &out).map_err(|e| format!("copiar render: {e}"))?;
+                                let _ = std::fs::remove_dir_all(&temp);
+                                return Ok(out);
+                            }
+                        } else {
+                            stable = 0;
+                        }
+                        last_len = m.len();
+                    }
+                    std::thread::sleep(Duration::from_millis(700));
+                }
+                Err(format!("o FL não terminou o render em 15 minutos ({})", out_tmp.display()))
+            })();
+            let _ = tx.send(result);
         });
     }
 
@@ -887,6 +1052,22 @@ impl Audio {
                     self.plugin_notice = Some("A varredura de plugins parou.".into());
                 }
                 Err(mpsc::TryRecvError::Empty) => ctx.request_repaint_after(Duration::from_millis(200)),
+            }
+        }
+        if let Some(rx) = &self.fl_render_job {
+            match rx.try_recv() {
+                Ok(Ok(path)) => {
+                    self.fl_render_job = None;
+                    self.plugin_notice = Some(format!("Render do FL pronto: {}", path.display()));
+                    self.playhead = 0.0;
+                    self.add_audio_files(vec![path]);
+                }
+                Ok(Err(e)) => {
+                    self.fl_render_job = None;
+                    self.plugin_notice = Some(e);
+                }
+                Err(mpsc::TryRecvError::Disconnected) => self.fl_render_job = None,
+                Err(mpsc::TryRecvError::Empty) => ctx.request_repaint_after(Duration::from_millis(300)),
             }
         }
         if let Some(rx) = &self.plugin_params_job {

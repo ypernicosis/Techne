@@ -67,6 +67,11 @@ tauri = { path = "compat/tauri", package = "tauri-compat" }
 tempfile = "3"
 
 # Icon, version fields and the DPI/long-path manifest of ateliet.exe.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", features = ["NSWindow", "NSView", "NSResponder", "NSGraphics", "NSApplication"] }
+objc2-foundation = { version = "0.3", features = ["NSGeometry", "NSString"] }
+
 [target.'cfg(windows)'.build-dependencies]
 winres = "0.1"
 

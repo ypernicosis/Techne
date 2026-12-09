@@ -1,9 +1,14 @@
 # Plugins — VST3 e Audio Unit (com o FL Studio no caminho)
 
+![a aba plugins, com o cartão do FL Studio e o render de .flp](screenshots/audio-fl-render.png)
+
 O audio studio passou a ter uma cadeia de inserts por faixa. A engine
 hospeda **VST3** (macOS, Windows e Linux) e **Audio Unit v2** (macOS),
 que são os formatos usados pelos plugins modernos do FL Studio — e o
-próprio FL Studio aparece como um plugin AU nesta máquina.
+próprio FL Studio aparece como um plugin AU nesta máquina. Como os
+plugins nativos Fruity não são VST/AU, o caminho compatível com eles é
+**renderizar o projeto `.flp` no próprio FL Studio** e trazer o WAV para
+a sessão; a aba plugins faz isso sem sair do techne.
 
 ## O que o FL Studio é, e o que ele não é
 
@@ -17,8 +22,9 @@ próprio FL Studio aparece como um plugin AU nesta máquina.
   Harmor, etc.) **não são VST/AU**. Eles são módulos internos do FL Studio
   e não têm uma ABI pública que outro host possa carregar. O navegador
   mostra quantos foram encontrados e explica isso; não finge que consegue
-  abri-los. Para usá-los, abra o FL Studio (ou exporte os stems do FL e
-  traga-os para a sessão).
+  abri-los. Para usá-los, o caminho é o **render do projeto `.flp`** (aba
+  plugins → *renderizar projeto FL*), que roda o motor do FL e devolve o
+  WAV; também é possível renderizar stems no próprio FL e importar a pasta.
 - Plugins **VST3/AU de terceiros** (o que normalmente se instala no FL)
   são hospedados de verdade, com áudio, parâmetros, bypass, estado e
   render no mix/stems.
@@ -26,6 +32,13 @@ próprio FL Studio aparece como um plugin AU nesta máquina.
   AU, e receber **notas MIDI** importadas de um `.mid`. O render envia
   note-on/note-off sample-accurate para o instrumento e depois passa o
   resultado pelos inserts.
+- O **editor nativo** de Audio Units que expõem uma `CocoaUI` é embutido
+  numa janela separada do techne. Plugins sem view (por exemplo o
+  `AUMIDISynth`) respondem “não expõe editor nativo”. O FL Studio AU é um
+  caso à parte: o wrapper `Symbiosis` entrega só um placeholder branco com
+  o logo fora do Logic/GarageBand (o binário trata esses dois hosts por
+  nome), então o botão de editor é bloqueado com uma mensagem e o projeto
+  FL deve ser configurado no próprio FL antes do render.
 
 ## Onde ficam
 
@@ -64,6 +77,39 @@ O `PluginRef` é serializado dentro de cada `Track` do `.taudio`:
    opaco para o `.taudio`; **bypass** desliga o insert sem removê-lo.
 5. Tocar ou exportar refaz o mix com a cadeia e com as notas MIDI. Os stems
    saem processados.
+
+## Renderizar um projeto FL (plugins nativos)
+
+O FL Studio aceita um projeto `.flp` pela linha de comando e renderiza sem
+abrir a interface:
+
+```sh
+open -a "FL Studio 20" --args -R -Ewav -O"/pasta/de/saida" "/caminho/projeto.flp"
+```
+
+O `-R` renderiza, `-Ewav` escolhe WAV e `-O` aponta a pasta de saída; o
+`.flp` fica onde está, então samples com caminho relativo continuam
+resolvendo. Na aba plugins, **renderizar projeto FL (.flp)**:
+
+1. pede o `.flp`;
+2. cria uma pasta de saída temporária dentro do cofre
+   (`.obsidian/techne/fl-render/`) e limpa o conteúdo anterior;
+3. roda o FL em background com `-O` apontando para essa pasta, espera o
+   WAV estabilizar e o copia para `Áudio/FL Studio/` no cofre;
+4. apaga a pasta temporária e importa o WAV como faixa da sessão, já no
+   arranjo.
+
+Isso vale para qualquer gerador/efeito nativo: o FL renderiza com o motor
+dele e o techne recebe áudio pronto. O FL precisa estar fechado; se já
+estiver aberto, o botão avisa em vez de disparar outro processo. O tempo
+limite é de 15 minutos.
+
+Evidência nesta máquina: o demo `Sacco - FlashyWaves.flp` (ZGameEditor
+Visualizer) gerou um WAV de **7,73 s, 44,1 kHz, estéreo, pico 0,9757**,
+importado automaticamente como faixa `Sacco - FlashyWaves`. O projeto de
+diagnóstico `FL Keys.flp` também renderiza, mas é silencioso (o pattern
+não está no playlist), o que mostra que o caminho respeita o arranjo do
+projeto.
 
 ## Varrer de novo
 
@@ -147,8 +193,28 @@ cargo check --bin techne --no-default-features --features audio
 
 O FL Studio AU também recebe as notas (`--fl`), mas com o projeto interno
 vazio ele devolve silêncio; o teste mostra `pico 0.00000` e explica que o
-projeto do FL precisa ter um gerador. O editor nativo do AU não está
-embutido, então essa configuração é feita no próprio FL Studio.
+projeto do FL precisa ter um gerador. O editor nativo desse AU até abre,
+mas o wrapper `Symbiosis` só desenha o placeholder/logo fora do
+Logic/GarageBand (a árvore é `SymbiosisView` + `MVCustomControl` 137×41;
+o binário tem caminhos específicos para `com.apple.logic.pro`,
+`com.apple.logic.express` e `com.apple.garageband`). Por isso o botão de
+editor é bloqueado para ele; a configuração é feita no próprio FL.
+
+Já o render nativo devolve áudio de verdade. Rodando o botão da aba
+plugins com `Sacco - FlashyWaves.flp`:
+
+```
+FL Studio renderizando em background…
+Render do FL pronto: .../Áudio/FL Studio/Sacco - FlashyWaves.wav
+faixa importada: Sacco - FlashyWaves
+WAV: 340893 frames · 7,73 s · pico 0,9757
+```
+
+O caminho de render também foi exercitado direto pela linha de comando
+com `FL Keys.flp` e com o demo do Sytrus; os WAVs foram medidos com
+`ffprobe`/`wave` antes de entrar na sessão.
+
+`cargo test -p techne_core daw::` passa com **19 testes**, incluindo os dois testes novos do host de plugins.
 
 ## Limites
 
@@ -156,9 +222,13 @@ embutido, então essa configuração é feita no próprio FL Studio.
 - Instrumentos recebem notas de um `.mid` importado, mas ainda não há piano
   roll para desenhar/editar notas na tela.
 - O FL Studio AU é um instrumento: as notas vão para ele, mas ele só produz
-  som se o projeto interno do FL tiver um instrumento/canal configurado.
-- Sem editor nativo embutido: os parâmetros são editáveis na janela do
-  techne; o GUI do plugin não é embutido.
+  som se o projeto interno do FL tiver um instrumento/canal configurado;
+  fora do Logic/GarageBand o editor mostra só o placeholder do wrapper.
+  Para os plugins nativos, use o render do `.flp`.
+- O editor nativo é embutido para Audio Units que expõem `CocoaUI`; o
+  `AUMIDISynth` não expõe view e o FL Studio AU mostra apenas o placeholder
+  do wrapper, então ambos ficam sem editor; os parâmetros continuam
+  editáveis na janela do techne.
 - Sem isolamento de processo: um plugin que derruba o processo derruba o
   app (a varredura VST3 pode carregar código de terceiros).
 - O processamento é offline, no render do mix; não há cadeia de tempo real

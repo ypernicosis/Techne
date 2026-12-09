@@ -16,6 +16,7 @@
 
 use serde::{Deserialize, Serialize};
 use truce_rack::core::{Event, EventBody, MidiData, Plugin, PluginCore};
+use truce_rack::core::editor::{PluginEditor, WindowHandle};
 use truce_rack::core::scanner::PluginScanner;
 use std::path::{Path, PathBuf};
 use crate::daw::session::MidiNote;
@@ -583,6 +584,60 @@ pub fn find_au(name: &str) -> Option<PluginRef> {
 /// Serialize a chain for the plugin cache/debug.
 pub fn chain_json(chain: &[PluginRef]) -> String {
     serde_json::to_string_pretty(chain).unwrap_or_default()
+}
+
+/// A plugin instance kept alive while its native editor is open.
+/// This is UI-thread state; audio rendering keeps using the session's
+/// `PluginRef` and `state` captured after the editor configured the plugin.
+pub struct NativeEditor {
+    plugin: Box<dyn Plugin<f32>>,
+    #[allow(dead_code)]
+    rate: u32,
+}
+
+impl NativeEditor {
+    /// Load, activate and open the plugin's native editor into `parent`
+    /// (an `NSView*` on macOS).
+    pub fn open(slot: &PluginRef, parent: *mut std::ffi::c_void, scale: f64) -> Result<NativeEditor, String> {
+        #[cfg(target_vendor = "apple")]
+        {
+            let mut plugin = load_plugin(slot)?;
+            let Some(layout) = plugin.supported_layouts().first().cloned() else {
+                return Err(format!("{}: nenhum layout de áudio", slot.name));
+            };
+            plugin.activate(layout, 48000.0, BLOCK).map_err(|e| format!("{}: {e}", slot.name))?;
+            let Some(editor) = plugin.editor() else {
+                return Err(format!("{} não expõe editor nativo", slot.name));
+            };
+            editor.open(WindowHandle::NSView(parent), scale).map_err(|e| format!("{}: editor: {e}", slot.name))?;
+            editor.show();
+            Ok(NativeEditor { plugin, rate: 48000 })
+        }
+        #[cfg(not(target_vendor = "apple"))]
+        {
+            let _ = (slot, parent, scale);
+            Err("editor nativo AU só existe no macOS".into())
+        }
+    }
+
+    pub fn size(&mut self) -> Option<(u32, u32)> {
+        self.plugin.editor()?.size()
+    }
+
+    pub fn set_size(&mut self, width: u32, height: u32) -> Option<(u32, u32)> {
+        self.plugin.editor()?.set_size(width, height)
+    }
+
+    pub fn close(&mut self) {
+        if let Some(e) = self.plugin.editor() {
+            e.close();
+        }
+        self.plugin.deactivate();
+    }
+
+    pub fn save_state(&mut self) -> Result<Vec<u8>, String> {
+        self.plugin.save_state().map_err(|e| e.to_string())
+    }
 }
 
 #[cfg(test)]

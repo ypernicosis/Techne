@@ -183,7 +183,7 @@ A compatibilidade de plugins (VST3, Audio Unit, faixa de instrumento MIDI, FL St
 
 ## Verificação
 
-- `cargo test -p techne_core daw::` — 17 testes: WAV float/24-bit, chunks e
+- `cargo test -p techne_core daw::` — 19 testes: WAV float/24-bit, chunks e
   marcadores, AIFF 80-bit, cache de picos, snap, divisão, fade, MIDI, import
   de pasta e render frame-exato.
 - Render de referência do `beat2`: 116,308 s, 13 clipes, pico −1,00 dBFS com
