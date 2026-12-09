@@ -56,7 +56,7 @@ O techne abre no hub, só com os cinco estúdios. `--studio=letter|visual|cinema
 
 A interface segue a estrutura dos programas de referência — a mesa do Clip Studio Paint na pintura, a dualidade objeto/editar do Blender na modelagem, o compositor do EffectCraft no cinema, o fluxo esquema → placa do KiCad no dev — mas com o cromo do ateliet: menus de texto, rails mudos, versalete e fios de cabelo. O módulo comum é `src/studios/chrome.rs`.
 
-A arquitetura e os testes de cada estúdio estão em [docs/ESTUDOS.md](docs/ESTUDOS.md); a análise do Blender e a reescrita em Rust estão em [docs/MODELAGEM.md](docs/MODELAGEM.md); o método do personagem low-poly e a engine estão em [docs/LOWPOLY.md](docs/LOWPOLY.md); os formatos nativos e a tabela de importação/exportação estão em [docs/FORMATOS.md](docs/FORMATOS.md). A pesquisa sobre renda e o manual da ferramenta estão em [docs/RENDA.md](docs/RENDA.md).
+A arquitetura e os testes de cada estúdio estão em [docs/ESTUDOS.md](docs/ESTUDOS.md); a análise do Blender e a reescrita em Rust estão em [docs/MODELAGEM.md](docs/MODELAGEM.md); os formatos nativos e a tabela de importação/exportação estão em [docs/FORMATOS.md](docs/FORMATOS.md). A pesquisa sobre renda e o manual da ferramenta estão em [docs/RENDA.md](docs/RENDA.md).
 
 ## a marca
 

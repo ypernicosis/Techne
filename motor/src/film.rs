@@ -34,7 +34,7 @@ pub fn render_film(
         let path: PathBuf = out.join(format!("{:05}.png", f));
         if f < (INTRO * FPS) as usize {
             if f >= start {
-                card(w, h, "Lady of Steel", "stable fluids · engine própria", "techne · estúdio dev")
+                card(w, h, "Techne", "stable fluids · engine própria", "techne · estúdio dev")
                     .write_png(&path)?;
             }
             continue;

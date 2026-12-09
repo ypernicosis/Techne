@@ -23,9 +23,7 @@ struct Variant {
 
 fn main() {
     let a: Vec<String> = std::env::args().collect();
-    let model = PathBuf::from(a.get(1).cloned().unwrap_or_else(|| {
-        "/Users/omena/Documents/Lady of Steel/arte/andromeda/modelos/Andromeda_Kid.glb".into()
-    }));
+    let model = PathBuf::from(a.get(1).cloned().unwrap_or_else(|| "Andromeda_Kid.glb".into()));
     let out = PathBuf::from(a.get(2).cloned().unwrap_or_else(|| "/tmp/gpu-film".into()));
     let secs: f32 = a.get(3).and_then(|s| s.parse().ok()).unwrap_or(4.0);
     std::fs::create_dir_all(&out).expect("pasta");

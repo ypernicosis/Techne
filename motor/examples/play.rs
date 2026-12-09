@@ -35,14 +35,13 @@ fn main() {
         .unwrap_or_else(|| {
             vec![
                 PathBuf::from("Andromeda_Kid.glb"),
-                PathBuf::from("../../Lady of Steel/arte/andromeda/modelos/Andromeda_Kid.glb"),
-                PathBuf::from("/Users/omena/Documents/Lady of Steel/arte/andromeda/modelos/Andromeda_Kid.glb"),
+                PathBuf::from("modelos/Andromeda_Kid.glb"),
             ]
         });
     let model = candidates.iter().find(|p| p.exists()).cloned().unwrap_or_else(|| candidates[0].clone());
 
     let mut window = Window::new(
-        "Lady of Steel — preview jogável (motor)",
+        "techne — preview do motor",
         WIN_W,
         WIN_H,
         WindowOptions { resize: false, ..Default::default() },
@@ -386,7 +385,7 @@ fn main() {
             );
         }
         window.set_title(&format!(
-            "Lady of Steel — preview jogável · {} · {:.0} km/h · {:.0} ms/quadro",
+            "techne — motor · {} · {:.0} km/h · {:.0} ms/quadro",
             clip,
             player.speed * 3.6,
             render_ms as f32

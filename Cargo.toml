@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "core", "motor", "character-cli"]
+members = [".", "core", "motor"]
 
 [package]
 name = "techne"
