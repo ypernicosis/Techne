@@ -23,7 +23,9 @@ struct Variant {
 
 fn main() {
     let a: Vec<String> = std::env::args().collect();
-    let model = PathBuf::from(a.get(1).cloned().unwrap_or_else(|| "Andromeda_Kid.glb".into()));
+    let model = PathBuf::from(a.get(1).cloned().unwrap_or_else(|| {
+        "/Users/omena/Documents/Lady of Steel/arte/andromeda/modelos/Andromeda_Kid.glb".into()
+    }));
     let out = PathBuf::from(a.get(2).cloned().unwrap_or_else(|| "/tmp/gpu-film".into()));
     let secs: f32 = a.get(3).and_then(|s| s.parse().ok()).unwrap_or(4.0);
     std::fs::create_dir_all(&out).expect("pasta");
@@ -80,6 +82,10 @@ fn main() {
             .and_then(|v| v.parse::<f32>().ok())
             .unwrap_or(2.2);
         look.march = 0.32;
+        look.fog_density = 0.006;
+        look.fog_planes = 0.35;
+        look.ground = [0.075, 0.070, 0.062];
+        look.fog_gain = 3.0;
         look.bias = std::env::var("MOTOR_BIAS").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(2.0);
         look.amb_shade = std::env::var("MOTOR_SHADE").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0);
         look.fill = std::env::var("MOTOR_FILL").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.40);
@@ -114,7 +120,7 @@ fn main() {
                 .unwrap_or(2.45)
                 + t * 0.16;
             let ground = engine.ground(0.0, 0.0);
-            let focus = motor::v3(0.0, ground + 1.15, 0.0);
+            let focus = motor::v3(0.0, ground + 0.95, 0.0);
             let eye = motor::v3(orbit.sin() * 5.4, ground + 3.6, orbit.cos() * 5.4);
             let cam = Camera { eye, target: focus, fovy: 44.0 };
 
@@ -143,7 +149,7 @@ fn main() {
                 } else {
                     gpu.draw_char(&glb, engine.anim.as_ref(), engine.anim_t, &model_m, eye, &cam, look.sun, k == 1);
                 }
-                let expo = std::env::var("MOTOR_EXP").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.66);
+                let expo = std::env::var("MOTOR_EXP").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.86);
                 panel[k] = gpu.frame(eye, focus, &look, motor::v3(0.0, ground, 0.0), expo);
             }
             // junta os painéis e escreve

@@ -803,7 +803,7 @@ impl Gpu {
             misc2: [char_pos.x, char_pos.z, 0.9, look.stir],
             vol: [self.vol_min.x, self.vol_min.y, self.vol_min.z, 39.0],
             vol2: [12.0, 39.0, look.near_clear, look.march],
-            misc3: [look.amb_shade, 0.0, 0.0, 0.0],
+            misc3: [look.amb_shade, look.fog_planes, look.fog_density, look.fog_gain],
         };
         self.queue.write_buffer(&self.cam_uniform, 0, bytemuck::bytes_of(&cam));
         let lvp = self.light_vp;

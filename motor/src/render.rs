@@ -69,6 +69,12 @@ pub struct Look {
     pub amb_shade: f32,
     /// Vies de peso dos puffs na direcao da esquerda da tela.
     pub bias: f32,
+    /// Densidade da fog de distancia (OoT).
+    pub fog_density: f32,
+    /// Opacidade global dos planos de nevoa (1 = padrao).
+    pub fog_planes: f32,
+    /// Ganho de cor da nevoa (multiplica a cor do ceu).
+    pub fog_gain: f32,
     pub label: String,
     pub sub: String,
     /// 0 = the plain field, 1 = the same field with a curl warp (the "+ stir" panel).
@@ -94,6 +100,9 @@ impl Default for Look {
             fill: 0.0,
             amb_shade: 0.0,
             bias: 0.0,
+            fog_density: 0.045,
+            fog_planes: 1.0,
+            fog_gain: 3.0,
             march: 0.55,
             label: String::new(),
             sub: String::new(),

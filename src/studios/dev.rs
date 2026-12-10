@@ -1436,8 +1436,8 @@ impl Dev {
 
 fn find_model(root: &Path) -> Option<PathBuf> {
     let candidates = [
-        root.join("modelos/Andromeda_Kid.glb"),
         root.join("../arte/andromeda/modelos/Andromeda_Kid.glb"),
+        PathBuf::from("/Users/omena/Documents/Lady of Steel/arte/andromeda/modelos/Andromeda_Kid.glb"),
     ];
     candidates.into_iter().find(|p| p.exists())
 }

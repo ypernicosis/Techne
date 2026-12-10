@@ -2,11 +2,11 @@
 //!
 //! The reference video has no narration: it is a speed model over music, and
 //! every instruction is in the Blender UI. The times below are the points where
-//! each stage starts.
+//! each stage starts; the evidence frames are in `docs/lowpoly/`.
 //!
 //! The `blender` field records what the video does; `techne` records the
 //! equivalent in this app. The recipe is data: the UI shows the current step,
-//! the MCP returns it.
+//! the MCP returns it, and `docs/LOWPOLY.md` is generated from the same source.
 
 use serde::{Deserialize, Serialize};
 

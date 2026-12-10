@@ -230,7 +230,7 @@ formato.
 ### Personagem low-poly
 
 O método do vídeo `j1Hxb3S3-Dc` ("semi realistic low poly characters", 4RW%)
-está em `core/src/character/`:
+está em `core/src/character/` e no manual [LOWPOLY.md](LOWPOLY.md):
 
 - **`HeadSpec` + `head()`** — casco simétrico e fechado, 99,5% quads, com anéis
   exatamente na linha dos olhos, base do nariz, boca e testa;
@@ -242,7 +242,18 @@ está em `core/src/character/`:
   techne.
 
 No app: `visual studio → modelagem → objeto → personagem low-poly` gera a
-cabeça, o cabelo e roda o portão.
+cabeça, o cabelo e roda o portão. O CLI `techne-character` faz o mesmo fora do
+app (`demo`, `head`, `hair`, `check`, `sheet`, `recipe`). As fotos são medidas
+por `tools/lowpoly/reference.py` (MediaPipe FaceMesh), e o MCP `lowpoly` expõe
+tudo a um agente.
+
+### Retrato 3D
+
+`docs/lowpoly/RETRATO.md` documenta o caminho foto → malha 3DMM → textura →
+render, com as ferramentas em `tools/portrait/` e o resultado em
+`models/retrato_final/` (38.365 v / 76.074 tris). É uma superfície facial 3D
+(textura projetada da foto), não uma cabeça fechada; o documento lista as
+tentativas de busto e por que a retopologia ainda é necessária.
 
 ### Materiais, renda e retícula
 

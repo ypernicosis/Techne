@@ -465,12 +465,12 @@ fn fs(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
   // O N64 nao tinha volumetria: era fog linear por distancia (RDP) mais
   // quads grandes de nevoa com textura rolando. E isso que da o look do
   // Ocarina: bandas macias, sem "casca", e barato.
-  let fog_col = vec3<f32>(0.175, 0.162, 0.138);
-  var fog = 1.0 - exp(-t_end * 0.028);
+  let fog_col = u.sky.xyz * u.misc3.w + vec3<f32>(0.02, 0.017, 0.013);
+  var fog = 1.0 - exp(-t_end * u.misc3.z);
   if (d.y < -0.02) {
     for (var i = 0; i < 3; i = i + 1) {
       let fi = f32(i);
-      let h = 0.45 + fi * 1.55;
+      let h = -1.9 + fi * 1.30;
       let tp = (u.eye.y - h) / -d.y;
       if (tp > 0.4 && tp < far) {
         let wp = u.eye.xyz + d * tp;
@@ -482,7 +482,7 @@ fn fs(@builtin(position) frag: vec4<f32>) -> @location(0) vec4<f32> {
         let n = fog_noise(q);
         let wisp = smoothstep(0.38, 0.62, n);
         let depth = 1.0 - smoothstep(0.55, 1.0, tp / max(t_end, 0.01));
-        fog = fog + wisp * depth * (0.62 - fi * 0.11);
+        fog = fog + wisp * depth * (0.72 - fi * 0.12) * u.misc3.y;
       }
     }
   }

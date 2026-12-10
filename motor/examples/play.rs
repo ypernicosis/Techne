@@ -35,13 +35,14 @@ fn main() {
         .unwrap_or_else(|| {
             vec![
                 PathBuf::from("Andromeda_Kid.glb"),
-                PathBuf::from("modelos/Andromeda_Kid.glb"),
+                PathBuf::from("../../Lady of Steel/arte/andromeda/modelos/Andromeda_Kid.glb"),
+                PathBuf::from("/Users/omena/Documents/Lady of Steel/arte/andromeda/modelos/Andromeda_Kid.glb"),
             ]
         });
     let model = candidates.iter().find(|p| p.exists()).cloned().unwrap_or_else(|| candidates[0].clone());
 
     let mut window = Window::new(
-        "techne — preview do motor",
+        "Lady of Steel — preview jogável (motor)",
         WIN_W,
         WIN_H,
         WindowOptions { resize: false, ..Default::default() },
@@ -106,7 +107,7 @@ fn main() {
         .position(|a| a == "--shot")
         .and_then(|i| args.get(i + 1))
         .map(PathBuf::from);
-    let shot_at = 45usize;
+    let shot_at: usize = std::env::var("MOTOR_SHOT_AT").ok().and_then(|v| v.parse().ok()).unwrap_or(45);
 
     while window.is_open() && !window.is_key_down(Key::Escape) && frame_no < max_frames {
         frame_no += 1;
@@ -280,11 +281,27 @@ fn main() {
         // ---- câmera atrás dela ---------------------------------------------
         let focus = v3(player.pos.x, player.pos.y + 0.85, player.pos.z);
         let (sy, cy) = cam_yaw.sin_cos();
-        let eye = v3(
+        let want_eye = v3(
             focus.x - sy * cam_dist * (1.0 - cam_pitch * 0.25),
             focus.y + 0.62 + cam_dist * cam_pitch * 0.55,
             focus.z - cy * cam_dist * (1.0 - cam_pitch * 0.25),
         );
+        // colisao da camera: se a linha focus->olho entra no morro, puxa a
+        // camera para antes do primeiro ponto enterrado (era o clipping)
+        let mut k = 1.0f32;
+        for i in 1..=10 {
+            let t = i as f32 / 10.0;
+            let p = focus + (want_eye - focus) * t;
+            if p.y < engine.ground(p.x, p.z) + 0.35 {
+                k = (i as f32 - 1.0) / 10.0;
+                break;
+            }
+        }
+        let mut eye = focus + (want_eye - focus) * k.max(0.22);
+        let floor = engine.ground(eye.x, eye.z) + 0.30;
+        if eye.y < floor {
+            eye.y = floor;
+        }
         engine.cam_override = Some(Camera { eye, target: focus, fovy: 46.0 });
         engine.char_pos = player.pos;
         engine.char_yaw = player.yaw;
@@ -385,7 +402,7 @@ fn main() {
             );
         }
         window.set_title(&format!(
-            "techne — motor · {} · {:.0} km/h · {:.0} ms/quadro",
+            "Lady of Steel — preview jogável · {} · {:.0} km/h · {:.0} ms/quadro",
             clip,
             player.speed * 3.6,
             render_ms as f32

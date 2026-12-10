@@ -217,7 +217,7 @@ impl Engine {
                     face.draw(&mut out, w, h, &sub, x0 + 27.0, 64.0, 11.0, 2.4, paper, 0.62);
                     text::hairline(&mut out, w, h, x0 + 27.0, 72.0, x0 + 27.0 + 150.0, paper, 0.22);
                 }
-                let credit = "TECHNE  ·  ENGINE PRÓPRIA";
+                let credit = "LADY OF STEEL  ·  TECHNE  ·  ENGINE PRÓPRIA";
                 face.draw(&mut out, w, h, credit, 26.0, h as f32 - 22.0, 9.5, 2.2, paper, 0.38);
             }
         }
