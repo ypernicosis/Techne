@@ -13,10 +13,10 @@
 | --- | --- | --- | --- |
 | b1 | `.tcinema` que não é pacote abre com erro em inglês (`not a storyboard file`) | baixa | documentado (arquivo de teste inválido; não é regressão) |
 | b2 | "salvar `.tcinema`/`.tpcb`/`.tsch`" exporta um instantâneo; o documento vivo continua o JSON e o próximo `⌘S` grava outro arquivo | baixa | documentado (padrão consistente nos três estúdios; confirmar como decisão) |
-| b3 | cinema e dev não têm desfazer (`⌘Z`) | média | aberto (fora do limite desta rodada) |
+| b3 | cinema e dev não têm desfazer (`⌘Z`) | média | dev corrigido (cena e placa); cinema aberto |
 | b4 | modelagem não tem flag de sujo nem salvamento ao sair; fechar o app perde o modelo não salvo | média | aberto (a correção pede aviso de UI) |
-| b5 | buffers do editor de código não são salvos ao sair e não avisam | baixa | aberto (o buffer tem `dirty`, ninguém o consulta na saída) |
-| b6 | os saves dos estúdios não são atômicos (`fs::write` direto) | média | aberto |
+| b5 | buffers do editor de código não são salvos ao sair e não avisam | baixa | corrigido (save do estúdio grava buffers; saída pergunta salvar/descartar/cancelar) |
+| b6 | os saves dos estúdios não são atômicos (`fs::write` direto) | média | corrigido no dev/EDA (temporário + rename); outros estúdios abertos |
 | b7 | `.ejogo` não existe no código; o contrato do jogo é `Dev/jogo.json` | baixa | documentado |
 | b8 | clone novo não carrega o workspace: `members` lista `character-cli`, que é ignorado pelo git | **alta** | corrigido |
 
