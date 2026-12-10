@@ -27,14 +27,29 @@ pub fn kind_icon(k: Kind) -> &'static str {
 
 fn mark(ui: &mut egui::Ui, center: egui::Pos2, r: f32, p: Palette) {
     let painter = ui.painter();
-    painter.circle_stroke(center, r, egui::Stroke::new(1.6_f32, p.text));
-    // two medianizes at 13°, the cut of the plate
-    let a = 13.0_f32.to_radians();
-    for sign in [1.0f32, -1.0] {
-        let d = egui::vec2(a.cos() * r, sign * a.sin() * r);
-        painter.line_segment([center - d, center + d], egui::Stroke::new(1.0_f32, p.text));
+    // The solid gear: twelve machined teeth, two 13° recesses that stop before
+    // the rim, and the non-photo blue hub. The same geometry as brand/mark.svg.
+    let teeth = 12usize;
+    let depth = 0.09_f32;
+    let n = teeth * 4;
+    let mut pts = Vec::with_capacity(n);
+    for i in 0..n {
+        let a = i as f32 / n as f32 * std::f32::consts::TAU - std::f32::consts::FRAC_PI_2;
+        let rr = if i % 4 == 0 || i % 4 == 3 {
+            r * (1.0 - depth)
+        } else {
+            r
+        };
+        pts.push(center + egui::vec2(a.cos(), a.sin()) * rr);
     }
-    painter.circle_filled(center, r * 0.22, egui::Color32::from_rgb(0x9B, 0xD3, 0xEA));
+    painter.add(egui::Shape::convex_polygon(pts, p.text, egui::Stroke::NONE));
+    let w = r * 0.157;
+    for k in 0..2 {
+        let a = 13.0_f32.to_radians() + k as f32 * std::f32::consts::FRAC_PI_2;
+        let d = egui::vec2(a.cos(), a.sin()) * (r * 0.78);
+        painter.line_segment([center - d, center + d], egui::Stroke::new(w, p.bg));
+    }
+    painter.circle_filled(center, r * 0.08, egui::Color32::from_rgb(0x9B, 0xD3, 0xEA));
 }
 
 /// The studio's name on the hub: the house writes everything lowercase.
@@ -378,8 +393,11 @@ fn continue_band(
     );
     tj.wrap = egui::text::TextWrapping::truncate_at_width((rect.width() - 240.0).max(100.0));
     let tg = ui.fonts_mut(|f| f.layout_job(tj));
-    ui.painter()
-        .galley(egui::pos2(tx, rect.center().y - 10.0 - tg.size().y / 2.0), tg, p.text);
+    ui.painter().galley(
+        egui::pos2(tx, rect.center().y - 10.0 - tg.size().y / 2.0),
+        tg,
+        p.text,
+    );
     let mut job = egui::text::LayoutJob::single_section(
         detail.to_string(),
         egui::TextFormat {
@@ -1274,7 +1292,11 @@ fn work_row(ui: &mut egui::Ui, w: &Work, p: Palette) -> egui::Response {
     );
     tj.wrap = egui::text::TextWrapping::truncate_at_width((rect.width() - 210.0).max(100.0));
     let tg = ui.fonts_mut(|f| f.layout_job(tj));
-    ui.painter().galley(egui::pos2(x + 38.0, cy - 11.0 - tg.size().y / 2.0), tg, p.text);
+    ui.painter().galley(
+        egui::pos2(x + 38.0, cy - 11.0 - tg.size().y / 2.0),
+        tg,
+        p.text,
+    );
 
     let roles = w.kind.roles().len().max(1);
     let missing: Vec<&str> = w.missing().iter().map(|(s, _)| studio_name(*s)).collect();
