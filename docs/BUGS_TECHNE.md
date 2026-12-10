@@ -13,10 +13,10 @@
 | --- | --- | --- | --- |
 | b1 | `.tcinema` que não é pacote abre com erro em inglês (`not a storyboard file`) | baixa | documentado (arquivo de teste inválido; não é regressão) |
 | b2 | "salvar `.tcinema`/`.tpcb`/`.tsch`" exporta um instantâneo; o documento vivo continua o JSON e o próximo `⌘S` grava outro arquivo | baixa | documentado (padrão consistente nos três estúdios; confirmar como decisão) |
-| b3 | cinema e dev não têm desfazer (`⌘Z`) | média | dev corrigido (cena e placa); cinema aberto |
-| b4 | modelagem não tem flag de sujo nem salvamento ao sair; fechar o app perde o modelo não salvo | média | aberto (a correção pede aviso de UI) |
-| b5 | buffers do editor de código não são salvos ao sair e não avisam | baixa | corrigido (save do estúdio grava buffers; saída pergunta salvar/descartar/cancelar) |
-| b6 | os saves dos estúdios não são atômicos (`fs::write` direto) | média | corrigido no dev/EDA (temporário + rename); outros estúdios abertos |
+| b3 | cinema e dev não têm desfazer (`⌘Z`) | média | aberto (fora do limite desta rodada) |
+| b4 | modelagem não tem flag de sujo nem salvamento ao sair; fechar o app perde o modelo não salvo | média | corrigido (dirty + diálogo salvar/descartar/cancelar) |
+| b5 | buffers do editor de código não são salvos ao sair e não avisam | baixa | aberto (o buffer tem `dirty`, ninguém o consulta na saída) |
+| b6 | os saves dos estúdios não são atômicos (`fs::write` direto) | média | corrigido na modelagem (`.tmodel`/OBJ/STL); cinema/dev seguem abertos |
 | b7 | `.ejogo` não existe no código; o contrato do jogo é `Dev/jogo.json` | baixa | documentado |
 | b8 | clone novo não carrega o workspace: `members` lista `character-cli`, que é ignorado pelo git | **alta** | corrigido |
 
@@ -56,6 +56,35 @@ cd /tmp/techne-clone && cargo metadata --no-deps --offline
 **prova.** `cargo metadata --no-deps --offline` no clone de
 `git archive HEAD` passa; `cargo test -p techne --features screenshot`
 continua verde neste checkout (o target compartilhado não muda).
+
+### b4 — modelagem avisa sobre trabalho não salvo
+
+**correção.** `Model` ganhou `dirty`, marcado por `Model::edit` (todo
+snapshot de operação) e pelos caminhos que não empilham undo (primitiva,
+câmera, luz, modificador, material). O título mostra `modelo *`; ir para o
+techne, para as notas, trocar de estúdio/cofre ou fechar a janela abre um
+diálogo **salvar e sair / descartar / cancelar** (`visual.rs`,
+`model_exit_dialog`). Cancelar (ou Esc) mantém o trabalho; não há auto-save.
+O fechar da janela é interceptado em `app.rs` (`ViewportCommand::CancelClose`)
+porque `on_exit` não pode perguntar.
+
+**prova.** `studios::model::tests::o_dialogo_de_saida_nao_deixa_sair_sem_decisao`,
+`salvar_no_dialogo_grava_e_limpa_o_sujo` e
+`docs/evidencia/visual-sair.png`.
+
+### b6 — saves da modelagem são atômicos
+
+**correção.** `core/src/model/io.rs::write_atomic` grava num temporário na
+mesma pasta e faz `persist` (rename) sobre o destino; `.tmodel`, OBJ e STL
+usam esse caminho. Falha no meio deixa o arquivo anterior intacto e não sobra
+`.techne-*.tmp`.
+
+**prova.** `model::io::tests::o_save_atomico_troca_o_arquivo_e_nao_deixa_temporario`,
+`o_obj_e_o_stl_sobrescritos_saem_de_uma_vez` e
+`falha_no_save_atomico_preserva_o_arquivo_antigo` (diretório sem permissão).
+
+**resta.** `Comp::save`, `Dev::save` e `Package::save` continuam com
+`fs::write` (b6 aberto fora da modelagem).
 
 ## documentados e abertos
 
@@ -153,8 +182,8 @@ salvamento automático.
 **reprodução.** `cargo test -p techne --features screenshot studios` passa;
 o caminho de saída é só leitura: `Studio::save` não referencia `self.model`.
 
-**estado.** aberto. correção sugerida: `Model::dirty` (marcado em `touch`) e
-um aviso na saída/troca de estúdio, ou salvar quando `rel` é `Some`.
+**estado.** corrigido (ver “b4 — modelagem avisa sobre trabalho não salvo”):
+`Model::dirty`, `model_exit_dialog` e o guarda de `CancelClose`.
 
 ### b5 — buffers do editor de código não são salvos ao sair
 
@@ -186,9 +215,9 @@ pelo journal.
 **reprodução.** leitura: `grep -rn "fs::write" core/src/compositor.rs
 core/src/model/io.rs src/studios/dev.rs core/src/native.rs`.
 
-**estado.** aberto. correção sugerida: trocar por `write_atomic` nos quatro
-pontos; é uma mudança pequena e sem UI, mas fora do limite desta rodada
-("só correções críticas").
+**estado.** corrigido na modelagem (`.tmodel`/OBJ/STL via `write_atomic`; ver
+“b6 — saves da modelagem são atômicos”). Cinema (`Comp::save`), dev
+(`Dev::save`) e `Package::save` continuam com `fs::write`.
 
 ### b7 — `.ejogo` não existe
 

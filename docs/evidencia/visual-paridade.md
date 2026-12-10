@@ -22,6 +22,9 @@
 | estado vazio | "nova cena" (cubo + câmera + luz), abrir `.tmodel`, seis primitivas | `model_empty_state` |
 | câmera e luz | botões no cabeçalho do viewport criam objetos `Camera`/`Light`; marcas de câmera e sol no viewport | `add_camera`, `add_light` |
 | arquivos | `.tmodel` (abrir/salvar), OBJ e STL (importar/exportar), quadro PNG 1600×900 | `io`, `save_png` |
+| desfazer | pilha de 32 snapshots da cena; `⌘Z`/`⌘⇧Z`, menu `editar` e botões; um arrasto = um passo | `Main::push_undo`, `Model::begin_gesture` |
+| trabalho não salvo | `modelo *`, diálogo salvar / descartar / cancelar ao sair para techne, notas, outro estúdio/cofre ou fechar | `Model::pending_leave`, `model_exit_dialog` |
+| save atômico | `.tmodel`, OBJ e STL gravam em temporário + rename; falha preserva o arquivo anterior | `io::write_atomic` |
 
 ## 2. atalhos
 
@@ -43,6 +46,7 @@
 | `T` / `N` | barra de ferramentas / painel lateral |
 | `Z` | alterna sólido → wireframe → material |
 | `Home` | enquadrar |
+| `⌘Z` / `⌘⇧Z` | desfazer / refazer (um arrasto de slider é um passo só) |
 
 teclas são ignoradas quando um campo de texto tem foco
 (`ctx.egui_wants_keyboard_input()`).
@@ -79,17 +83,26 @@ teclas são ignoradas quando um campo de texto tem foco
 
 ## 5. prova
 
-- `cargo test -p techne --features screenshot studios::model`
+- `cargo test -p techne --features screenshot studios::model` — 9 testes:
   - `a_cena_nova_tem_cubo_camera_e_luz`
   - `o_workspace_de_sombreamento_usa_o_material_e_abre_o_painel`
   - `extrudar_a_face_do_cubo_cresce_quatro_faces_e_seis_vertices`
   - `a_linha_do_tempo_nao_promete_chaves_que_o_motor_nao_tem`
+  - `o_transform_de_teclado_move_e_o_esc_restaura_o_snapshot`
+  - `o_arrasto_de_transformar_e_um_passo_so_no_desfazer`
+  - `a_operacao_de_malha_volta_no_desfazer_e_refaz`
+  - `o_dialogo_de_saida_nao_deixa_sair_sem_decisao`
+  - `salvar_no_dialogo_grava_e_limpa_o_sujo`
+- `cargo test -p techne_core model::io` — 6 testes, incluindo o save atômico
+  e a falha que preserva o arquivo antigo.
 - `docs/evidencia/visual-objeto.png` — modo objeto, cubo selecionado, rail,
   outliner, propriedades e linha do tempo.
 - `docs/evidencia/visual-editar.png` — modo editar com a face da frente
   selecionada, elemento `face` ativo e estatísticas no rodapé.
-- screenshots gerados com `ATELIET_SCREENSHOT` e `TECHNE_MODEL_MODE=editar`
-  para o segundo; `TECHNE_VISUAL_TAB=3d` abre direto na modelagem.
+- `docs/evidencia/visual-sair.png` — o diálogo de saída com o modelo sujo
+  (`modelo *` no canto, `salvar e sair / descartar / cancelar`).
+- screenshots gerados com `ATELIET_SCREENSHOT`; `TECHNE_VISUAL_TAB=3d` abre
+  direto na modelagem e `TECHNE_MODEL_LEAVE=1` mostra o diálogo de saída.
 
 ## 6. o que entra na próxima onda
 
