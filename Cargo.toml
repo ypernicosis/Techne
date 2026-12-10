@@ -1,5 +1,8 @@
 [workspace]
-members = [".", "core", "motor", "character-cli"]
+members = [".", "core", "motor"]
+# `character-cli` and `character-test` are local work, outside the repository
+# (see .gitignore); excluding them keeps a fresh clone loading.
+exclude = ["character-cli", "character-test"]
 
 [package]
 name = "techne"

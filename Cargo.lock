@@ -5432,15 +5432,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "techne-character"
-version = "0.1.0"
-dependencies = [
- "serde",
- "serde_json",
- "techne_core",
-]
-
-[[package]]
 name = "techne_core"
 version = "0.1.0"
 dependencies = [

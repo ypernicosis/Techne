@@ -5939,4 +5939,65 @@ mod tests {
         assert_eq!(c.bottom_tab, BottomTab::Queue);
         assert_eq!(c.right_tab, RightTab::Preview);
     }
+
+    /// O `.tcinema` é pacote, não o JSON plano do `.comp.json`: ele precisa
+    /// levar a curva de cada chave e os marcadores de batida pelo zip, que é
+    /// o que a exportação para EffectCraft não guarda.
+    #[test]
+    fn o_pacote_tcinema_leva_camadas_chaves_e_marcadores() {
+        let d = tempfile::tempdir().unwrap();
+        let mut c = Cinema::default();
+        c.create(d.path(), "curta de inverno", 1920, 1080, 30.0, 6.0);
+        let i = c.comp.add(LayerKind::Solid {
+            color: [0.1, 0.2, 0.3],
+        });
+        key_with_ease(
+            &mut c.comp.layers[i].transform.position,
+            0.0,
+            [0.0, 540.0],
+            Interp::EaseInOut,
+            EaseCurve::EASE_IN_OUT,
+        );
+        key_with_ease(
+            &mut c.comp.layers[i].transform.position,
+            2.0,
+            [1920.0, 540.0],
+            Interp::EaseInOut,
+            EaseCurve::BACK_OUT,
+        );
+        c.comp.markers = vec![0.0, 1.0, 2.0];
+
+        let mut pkg = Package::new(
+            Kind::Cinema,
+            &c.comp.name,
+            serde_json::to_value(&c.comp).unwrap(),
+        );
+        pkg = pkg.with_source("Filmes/curta-de-inverno.tcinema");
+        let path = d.path().join("Filmes/curta-de-inverno.tcinema");
+        pkg.save(&path).unwrap();
+
+        let back = Package::load(&path).unwrap();
+        assert_eq!(back.manifest.kind, Kind::Cinema);
+        let comp: Comp = serde_json::from_value(back.content).unwrap();
+        assert_eq!(comp.name, "curta de inverno");
+        assert_eq!(comp.width, 1920);
+        assert_eq!(comp.layers.len(), 1);
+        assert_eq!(comp.markers, vec![0.0, 1.0, 2.0]);
+        let keys = &comp.layers[0].transform.position.keys;
+        assert_eq!(keys.len(), 2);
+        assert!(
+            keys.iter().all(|k| k.ease.is_some()),
+            "a curva é o que o pacote existe para guardar"
+        );
+
+        // and the project bin reads the package without opening it
+        c.refresh(d.path());
+        let row = c
+            .project_rows
+            .iter()
+            .find(|r| r.kind == "tcinema")
+            .expect("o pacote aparece no projeto");
+        assert_eq!((row.width, row.height), (1920, 1080));
+        assert!((row.duration - 6.0).abs() < 1e-9);
+    }
 }

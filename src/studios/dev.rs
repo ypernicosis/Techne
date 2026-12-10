@@ -4718,4 +4718,73 @@ mod tests {
             .iter()
             .any(|(_, _, p, _)| p.net == "GND"));
     }
+
+    /// Os documentos vivos do dev são os JSON em `Dev/`; fechar e reabrir tem
+    /// que encontrar a mesma cena, o mesmo esquema, a mesma placa e o modo em
+    /// que a pessoa estava.
+    #[test]
+    fn o_dev_guarda_e_relê_o_jogo_o_esquema_e_a_placa() {
+        let d = tempfile::tempdir().unwrap();
+        let mut dev = Dev::default();
+        let world = dev
+            .scene
+            .nodes
+            .iter()
+            .find(|n| n.name == "mundo")
+            .unwrap()
+            .id;
+        let sprite = dev.scene.add(NodeKind::Sprite, Some(world));
+        let comps = dev.schematic.comps.len();
+        dev.mode = Mode::Placa;
+        dev.save(d.path());
+
+        for rel in ["Dev/jogo.json", "Dev/esquema.json", "Dev/placa.json"] {
+            assert!(d.path().join(rel).is_file(), "falta {rel}");
+        }
+        assert!(d.path().join(".obsidian/techne/dev.json").is_file());
+
+        let mut back = Dev::default();
+        back.refresh(d.path());
+        assert_eq!(back.mode, Mode::Placa);
+        assert_eq!(back.scene.nodes.len(), dev.scene.nodes.len());
+        assert!(back.scene.nodes.iter().any(|n| n.id == sprite));
+        assert_eq!(back.schematic.comps.len(), comps);
+        assert_eq!(back.pcb.footprints.len(), dev.pcb.footprints.len());
+    }
+
+    /// `.tsch` e `.tpcb` são pacotes (manifesto + conteúdo), e o caminho de
+    /// abrir lê o mesmo JSON de volta nas structs vivas.
+    #[test]
+    fn os_pacotes_tsch_e_tpcb_vão_e_voltam() {
+        let d = tempfile::tempdir().unwrap();
+        let mut dev = Dev::default();
+        dev.update_pcb();
+
+        let tsch = Package::new(
+            NativeKind::Schematic,
+            "esquema",
+            serde_json::to_value(&dev.schematic).unwrap(),
+        )
+        .with_source("Dev/esquema.tsch");
+        let tsch_path = d.path().join("Dev/esquema.tsch");
+        tsch.save(&tsch_path).unwrap();
+        let back = Package::load(&tsch_path).unwrap();
+        assert_eq!(back.manifest.kind, NativeKind::Schematic);
+        let schematic: Schematic = serde_json::from_value(back.content).unwrap();
+        assert_eq!(schematic.comps.len(), dev.schematic.comps.len());
+        assert_eq!(schematic.to_csv(), dev.schematic.to_csv());
+
+        let tpcb = Package::new(
+            NativeKind::Pcb,
+            &dev.pcb.name,
+            serde_json::to_value(&dev.pcb).unwrap(),
+        );
+        let tpcb_path = d.path().join("Dev/placa.tpcb");
+        tpcb.save(&tpcb_path).unwrap();
+        let back = Package::load(&tpcb_path).unwrap();
+        assert_eq!(back.manifest.kind, NativeKind::Pcb);
+        let pcb: Pcb = serde_json::from_value(back.content).unwrap();
+        assert_eq!(pcb.footprints.len(), dev.pcb.footprints.len());
+        assert_eq!(pcb.tracks.len(), dev.pcb.tracks.len());
+    }
 }
