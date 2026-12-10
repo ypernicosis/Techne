@@ -4,9 +4,11 @@
     pip install fonttools uharfbuzz skia-pathops
     python3 brand/build.py
 
-The mark is the round panel of ateliet, inked and ruled: a disc cut by two gutters
-at 13°, with the hub still in non-photo blue. The wordmark is Newsreader Italic
-(SIL OFL 1.1), outlined, so no font ships with the repository.
+The mark is the round panel of ateliet after it became a part: a solid gear with
+twelve machined teeth, ruled by the same two gutters at 13°. The gutters are a
+recess in the face and the toothed rim closes over them; the hub is still in
+non-photo blue. The wordmark is Newsreader Italic (SIL OFL 1.1), outlined, so no
+font ships with the repository.
 """
 import math
 import os
@@ -33,6 +35,12 @@ RADIUS = 280
 GUTTER = 44          # the medianiz of the ateliet page
 HUB = 22             # radius of the blue hub
 SLANT = 13.0         # the stem angle of Newsreader Italic
+TEETH = 12           # four quadrants of three teeth
+TOOTH_DEPTH = 0.09   # 25 of 280: a machined tooth, not a sun
+TOOTH_ROOT = 15.0    # angular width at the root, degrees
+TOOTH_TIP = 12.5     # angular width at the tip, degrees
+TOOTH_PHASE = -2.0   # a valley at 13°, so the gutters end between teeth
+WEB = 40             # solid band between the gutter recess and the root circle
 
 
 # ── primitives ───────────────────────────────────────────────────────────────
@@ -88,25 +96,45 @@ def d_of(p):
 
 # ── the mark ─────────────────────────────────────────────────────────────────
 
+def tooth(theta, root, tip, w_root, w_tip, cx=CX, cy=CY):
+    """One machined tooth: straight flanks, a flat tip and a flat root chord."""
+    def pt(r, a):
+        ar = math.radians(a)
+        return (cx + r * math.cos(ar), cy + r * math.sin(ar))
+    return poly([pt(root, theta - w_root / 2), pt(tip, theta - w_tip / 2),
+                 pt(tip, theta + w_tip / 2), pt(root, theta + w_root / 2)])
+
+
 def spokes(angle=SLANT, width=GUTTER):
     a = bar(angle, 800, width)
     b = bar(angle + 90, 800, width)
     return pathops.op(a, b, pathops.PathOp.UNION)
 
 
-def mark_d(angle=SLANT, radius=RADIUS, gutter=GUTTER, hub=HUB):
-    """(quads, hub): the inked disc with its gutters cut out, and the blue hub."""
-    disc = circle(CX, CY, radius)
-    quads = pathops.op(disc, spokes(angle, gutter), pathops.PathOp.DIFFERENCE)
-    return d_of(quads), d_of(circle(CX, CY, hub))
+def gear_d(radius=RADIUS, depth=TOOTH_DEPTH, teeth=TEETH, w_root=TOOTH_ROOT,
+           w_tip=TOOTH_TIP, phase=TOOTH_PHASE, gutter=GUTTER, hub=HUB,
+           inner=None, web=WEB):
+    """(gear, hub): twelve teeth on a solid body. The two gutters are milled as a
+    recess that stops `web` short of the root, so the toothed rim stays whole.
+    `inner` opens the ring for the anima mark."""
+    root = radius * (1 - depth)
+    body = circle(CX, CY, root)
+    if inner:
+        body = pathops.op(body, circle(CX, CY, inner), pathops.PathOp.DIFFERENCE)
+    recess = pathops.op(spokes(width=gutter), circle(CX, CY, root - web), pathops.PathOp.INTERSECTION)
+    body = pathops.op(body, recess, pathops.PathOp.DIFFERENCE)
+    for i in range(teeth):
+        body = pathops.op(body, tooth(phase + i * 360 / teeth, root, radius, w_root, w_tip),
+                          pathops.PathOp.UNION)
+    return d_of(body), d_of(circle(CX, CY, hub))
 
 
 def mark_svg(mono=False):
-    quads, hub = mark_d()
+    gear, hub = gear_d()
     ink = "currentColor" if mono else INK
     hub_color = ink if mono else BLUE
     x0, y0, x1, y1 = BOX
-    inner = f'<path d="{quads}" fill="{ink}"/><path d="{hub}" fill="{hub_color}"/>'
+    inner = f'<path d="{gear}" fill="{ink}"/><path d="{hub}" fill="{hub_color}"/>'
     return svg(inner, 560, 560, f"{x0} {y0} {x1 - x0} {y1 - y0}")
 
 
@@ -179,9 +207,9 @@ def lockup(dark=False):
     side = cap * 1.08
     gap = side * 0.36
     k = side / (BOX[2] - BOX[0])
-    quads, hub = mark_d()
+    gear, hub = gear_d()
     mk = (f'<g transform="translate(0,{-side:.2f}) scale({k:.5f}) translate({-BOX[0]},{-BOX[1]})">'
-          f'<path d="{quads}" fill="{PAPER if dark else INK}"/><path d="{hub}" fill="{BLUE}"/></g>')
+          f'<path d="{gear}" fill="{PAPER if dark else INK}"/><path d="{hub}" fill="{BLUE}"/></g>')
     tx = side + gap
     text = f'<path transform="translate({tx:.2f},0)" d="{d}" fill="{PAPER if dark else INK}"/>'
     bounds = (0, min(m["bounds"][1], -side), tx + m["bounds"][2], 0)
@@ -199,26 +227,27 @@ def squircle(cx=512, cy=512, r=412, n=5.0, steps=240):
     return "M" + " L".join(f"{x:.2f},{y:.2f}" for x, y in pts) + "Z"
 
 
-def tile(uid):
-    return (f'<defs><linearGradient id="p{uid}" x1="0" y1="0" x2="0" y2="1">'
-            f'<stop offset="0" stop-color="#F9F7F2"/><stop offset="1" stop-color="#EFECE5"/></linearGradient></defs>'
-            f'<path d="{squircle()}" fill="url(#p{uid})"/>')
+def tile():
+    """The paper tile: flat, no gradient, so the icon is three colours and nothing else."""
+    return f'<path d="{squircle()}" fill="{PAPER}"/>'
 
 
 def icon_large():
-    quads, hub = mark_d()
+    gear, hub = gear_d()
     k = 0.60 * 1024 / (BOX[2] - BOX[0])
     g = (f'<g transform="translate(512,512) scale({k:.5f}) translate({-(BOX[0] + BOX[2]) / 2},{-((BOX[1] + BOX[3]) / 2)})">'
-         f'<path d="{quads}" fill="{INK}"/><path d="{hub}" fill="{BLUE}"/></g>')
-    return svg(tile("L") + g, 1024, 1024)
+         f'<path d="{gear}" fill="{INK}"/><path d="{hub}" fill="{BLUE}"/></g>')
+    return svg(tile() + g, 1024, 1024)
 
 
 def icon_small():
-    quads, hub = mark_d(radius=RADIUS, gutter=64, hub=26)
+    # Optical small size: ten teeth, deeper and wider, and a thicker recess.
+    gear, hub = gear_d(teeth=10, depth=0.11, w_root=20, w_tip=17, phase=-5,
+                       gutter=52, web=48, hub=26)
     k = 0.66 * 1024 / (BOX[2] - BOX[0])
     g = (f'<g transform="translate(512,512) scale({k:.5f}) translate({-(BOX[0] + BOX[2]) / 2},{-((BOX[1] + BOX[3]) / 2)})">'
-         f'<path d="{quads}" fill="{INK}"/><path d="{hub}" fill="{BLUE}"/></g>')
-    return svg(f'<path d="{squircle()}" fill="{PAPER}"/>' + g, 1024, 1024)
+         f'<path d="{gear}" fill="{INK}"/><path d="{hub}" fill="{BLUE}"/></g>')
+    return svg(tile() + g, 1024, 1024)
 
 
 # ── construction sheet ───────────────────────────────────────────────────────
@@ -258,7 +287,7 @@ def spec_sheet():
     mx, my = 400, 450            # mark centre on the sheet
     ox, oy = mx - CX, my - CY    # offset of the mark's own coordinates
 
-    quads, hub = mark_d()
+    gear, hub = gear_d()
     out = [f'<rect width="{W}" height="{H}" fill="{PAPER}"/>']
 
     # crop ticks
@@ -274,16 +303,22 @@ def spec_sheet():
         a = math.radians(ang)
         out.append(hair(mx - math.cos(a) * 280, my - math.sin(a) * 280,
                         mx + math.cos(a) * 280, my + math.sin(a) * 280, BLUE, 1.2, dash="10 5"))
-    out.append(f'<g transform="translate({ox},{oy})"><path d="{quads}" fill="{INK}"/><path d="{hub}" fill="{BLUE}"/></g>')
+    # root circle and the end of the recess: the two radii that make the tooth.
+    for r in (RADIUS * (1 - TOOTH_DEPTH), RADIUS * (1 - TOOTH_DEPTH) - WEB):
+        out.append(f'<circle cx="{mx}" cy="{my}" r="{r:.1f}" fill="none" stroke="{GUIDE}" '
+                   f'stroke-width="1" stroke-dasharray="3 6"/>')
+    out.append(f'<g transform="translate({ox},{oy})"><path d="{gear}" fill="{INK}"/><path d="{hub}" fill="{BLUE}"/></g>')
 
     # caption
     out.append(label("marca", 860, 118, 14, "#6B6B70", 90))
-    out.append(label("o painel redondo do ateliet,", 860, 168, 27, INK, 0))
-    out.append(label("fechado em tinta", 860, 202, 27, INK, 0))
-    out.append(label("duas medianizes a 13°, o miolo em azul não-fotográfico", 860, 244, 16, "#6B6B70", 5))
+    out.append(label("o painel virou peça;", 860, 168, 27, INK, 0))
+    out.append(label("a peça virou engrenagem", 860, 202, 27, INK, 0))
+    out.append(label("doze dentes usinados, duas medianizes a 13°,", 860, 244, 16, "#6B6B70", 5))
+    out.append(label("o miolo em azul não-fotográfico", 860, 268, 16, "#6B6B70", 5))
 
     # measures
-    rows = [("diâmetro", "560"), ("medianiz", "44"), ("eixo", "44"), ("ângulo", "13°"), ("caixa", "560 × 560")]
+    rows = [("diâmetro", "560"), ("dentes", "12"), ("profundidade", "25 · 9%"),
+            ("medianiz", "44"), ("eixo", "44"), ("ângulo", "13°")]
     ty = 330
     out.append(hair(860, ty, 1480, ty, GUIDE, 1))
     for name, value in rows:
@@ -293,8 +328,8 @@ def spec_sheet():
         out.append(hair(860, ty, 1480, ty, GUIDE, 1))
 
     # note
-    out.append(label("as medianizes cortam a peça de fora a fora.", 860, 644, 16, "#6B6B70", 5))
-    out.append(label("o azul é o eixo, e aparece uma vez por peça.", 860, 670, 16, "#6B6B70", 5))
+    out.append(label("as medianizes são um rebaixo: o aro as segura.", 860, 674, 16, "#6B6B70", 5))
+    out.append(label("o azul é o eixo, e aparece uma vez por peça.", 860, 700, 16, "#6B6B70", 5))
 
     # title block
     out.append(hair(110, 800, 1490, 800, GUIDE, 1))
@@ -345,7 +380,7 @@ def plate_mark():
                f'stroke="{GUIDE}" stroke-width="1" stroke-dasharray="3 6"/>')
     out.append(embed(mark_svg(), mx, my, size))
     out.append(label("símbolo", 72, 928, 14, "#6B6B70", 90))
-    out.append(label("ø 560 · medianiz 44 · eixo 44 · 13°", 928, 928, 14, "#6B6B70", 20, anchor="end"))
+    out.append(label("ø 560 · 12 dentes · 9% · medianiz 44 · eixo 44 · 13°", 928, 928, 14, "#6B6B70", 20, anchor="end"))
     return plate(W, H, PAPER, "".join(out))
 
 
@@ -388,7 +423,7 @@ def plate_icons():
         out.append(label(str(size), x + size / 2, base + 44, 13, "#6B6B70", 60, anchor="middle"))
         x += size + gap
     out.append(label("o ícone", 110, 64, 14, "#6B6B70", 90))
-    out.append(label("a partir de 32 px, icon-small: peça maior, medianizes mais grossas", 1490, 560, 14, "#6B6B70", 20, anchor="end"))
+    out.append(label("abaixo de 32 px, icon-small: dez dentes, mais grossos", 1490, 560, 14, "#6B6B70", 20, anchor="end"))
     return plate(W, H, PAPER, "".join(out))
 
 
