@@ -50,10 +50,17 @@ pub fn rel_path(root: &Path, p: &Path) -> String {
 
 /// Replace a note in one rename, without borrowing a sibling's filename.
 pub fn write_atomic(path: &Path, text: &str) -> io::Result<()> {
+    write_atomic_bytes(path, text.as_bytes())
+}
+
+/// The byte form of [`write_atomic`], for packages (`.tcinema`, `.ecproj`).
+/// The temporary file lives in the destination's own folder, so the final
+/// `rename` never crosses a filesystem: the old file survives a failure whole.
+pub fn write_atomic_bytes(path: &Path, data: &[u8]) -> io::Result<()> {
     let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     fs::create_dir_all(dir)?;
     let mut builder = tempfile::Builder::new();
-    builder.prefix(".ateliet-");
+    builder.prefix(".techne-");
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -64,7 +71,7 @@ pub fn write_atomic(path: &Path, text: &str) -> io::Result<()> {
         builder.permissions(permissions);
     }
     let mut file = builder.tempfile_in(dir)?;
-    file.write_all(text.as_bytes())?;
+    file.write_all(data)?;
     file.persist(path)?;
     Ok(())
 }
@@ -130,5 +137,47 @@ pub fn copy_recursive(from: &Path, to: &Path) -> std::io::Result<()> {
             fs::create_dir_all(p)?;
         }
         fs::copy(from, to).map(|_| ())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The old file must survive whole when the write cannot happen: a plain
+    /// file where the target folder should be makes `create_dir_all` fail
+    /// before the temporary file is ever created.
+    #[test]
+    fn o_save_atomico_preserva_o_arquivo_antigo_e_nao_deixa_resto() {
+        let d = tempfile::tempdir().unwrap();
+        let note = d.path().join("nota.md");
+        write_atomic(&note, "primeiro").unwrap();
+        write_atomic(&note, "segundo").unwrap();
+        assert_eq!(fs::read_to_string(&note).unwrap(), "segundo");
+
+        let blocker = d.path().join("blocker");
+        fs::write(&blocker, "conteúdo antigo").unwrap();
+        let target = blocker.join("impossivel.md");
+        assert!(write_atomic(&target, "novo").is_err());
+        assert_eq!(fs::read_to_string(&blocker).unwrap(), "conteúdo antigo");
+
+        let leftovers: Vec<_> = fs::read_dir(d.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with(".techne-"))
+            .collect();
+        assert!(leftovers.is_empty(), "arquivos temporários: {leftovers:?}");
+    }
+
+    /// Bytes are the package's case: an invalid existing file is replaced in
+    /// one rename, never read and rewritten by halves.
+    #[test]
+    fn bytes_atomicos_trocam_um_arquivo_invalido_inteiro() {
+        let d = tempfile::tempdir().unwrap();
+        let pkg = d.path().join("filme.tcinema");
+        fs::write(&pkg, b"lixo antigo").unwrap();
+        write_atomic_bytes(&pkg, b"PK\x03\x04novo").unwrap();
+        assert_eq!(fs::read(&pkg).unwrap(), b"PK\x03\x04novo");
     }
 }

@@ -69,6 +69,16 @@ pub struct Cinema {
     pub tl_scroll: f32,
     pub last_export: Option<String>,
     pub dirty: bool,
+    /// Snapshots before each gesture, newest last; `redo` mirrors them.
+    undo: Vec<Comp>,
+    redo: Vec<Comp>,
+    /// The pointer/focus that owns the current undo entry, so a drag or a
+    /// typed word is one step and not one per frame.
+    undo_gesture: Option<egui::Id>,
+    /// The `salvar / descartar / cancelar` dialog for leaving the studio.
+    leave: Option<Leave>,
+    /// Answered "descartar": the automatic save on the way out must not run.
+    discard: bool,
     pub status: Option<String>,
     #[allow(dead_code)]
     pub exported: bool,
@@ -79,6 +89,41 @@ pub struct Cinema {
     tick: Instant,
     draw_start: Option<[f32; 2]>,
     error: Option<String>,
+}
+
+/// Where the exit dialog wants to go when the person answers it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Leave {
+    Home,
+    Notes,
+    Quit,
+}
+
+/// The three answers of the exit dialog.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LeaveChoice {
+    Save,
+    Discard,
+    Cancel,
+}
+
+/// What the answer did: stay in the studio or leave by that door.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LeaveDone {
+    Stay,
+    Home,
+    Notes,
+    Quit,
+}
+
+impl LeaveDone {
+    fn from_leave(leave: Leave) -> LeaveDone {
+        match leave {
+            Leave::Home => LeaveDone::Home,
+            Leave::Notes => LeaveDone::Notes,
+            Leave::Quit => LeaveDone::Quit,
+        }
+    }
 }
 
 /// A composition in the project bin, with what its columns show.
@@ -148,6 +193,11 @@ impl Default for Cinema {
             tl_scroll: 0.0,
             last_export: None,
             dirty: false,
+            undo: Vec::new(),
+            redo: Vec::new(),
+            undo_gesture: None,
+            leave: None,
+            discard: false,
             status: None,
             exported: false,
             export: None,
@@ -162,6 +212,11 @@ impl Default for Cinema {
         // the playhead and a few markers, made through the same API a hand uses.
         if std::env::var("TECHNE_CINEMA_DEMO").is_ok() {
             c.demo();
+        }
+        // The exit dialog for the evidence screenshot, like the demo above.
+        if std::env::var("TECHNE_CINEMA_LEAVE").is_ok() {
+            c.dirty = true;
+            c.leave = Some(Leave::Quit);
         }
         c
     }
@@ -178,15 +233,223 @@ impl Cinema {
             .collect();
     }
 
+    /// The automatic save of a studio switch or of the app closing. It
+    /// respects an answered "descartar": the document is not written.
     pub fn save(&mut self, root: &Path) {
+        if self.discard {
+            return;
+        }
+        let _ = self.save_document(root);
+    }
+
+    /// The explicit save (`⌘S`, `salvar` in the dialog): always writes, and
+    /// clears a previous "descartar" choice.
+    pub fn save_document(&mut self, root: &Path) -> bool {
         self.error = None;
-        if let Some(rel) = &self.rel {
-            if let Err(e) = self.comp.save(root, rel) {
-                self.error = Some(e);
-            } else {
+        self.discard = false;
+        let Some(rel) = self.rel.clone() else {
+            return false;
+        };
+        match self.comp.save(root, &rel) {
+            Ok(()) => {
                 self.dirty = false;
+                true
+            }
+            Err(e) => {
+                self.error = Some(e);
+                false
             }
         }
+    }
+
+    fn clear_history(&mut self) {
+        self.undo.clear();
+        self.redo.clear();
+        self.undo_gesture = None;
+        self.leave = None;
+    }
+
+    /// One undo entry for a whole gesture. Called before the mutation, with
+    /// the id of the widget (or the focused field) doing it.
+    fn note_undo(&mut self, gesture: egui::Id) {
+        if self.undo_gesture == Some(gesture) {
+            return;
+        }
+        self.undo_gesture = Some(gesture);
+        self.push_undo();
+    }
+
+    /// A discrete action (menu, button, shortcut): always its own step.
+    fn push_undo(&mut self) {
+        self.undo.push(self.comp.clone());
+        if self.undo.len() > 32 {
+            self.undo.remove(0);
+        }
+        self.redo.clear();
+    }
+
+    /// The pointer came up (or the field lost focus): the next edit is a new
+    /// undo step. Called once per frame, after the panels.
+    fn settle_undo_gesture(&mut self, ctx: &egui::Context) {
+        let Some(gesture) = self.undo_gesture else {
+            return;
+        };
+        let down = ctx.input(|i| i.pointer.any_down());
+        let focused = ctx.memory(|m| m.focused());
+        if !down && focused != Some(gesture) {
+            self.undo_gesture = None;
+        }
+    }
+
+    fn can_undo(&self) -> bool {
+        !self.undo.is_empty()
+    }
+
+    fn can_redo(&self) -> bool {
+        !self.redo.is_empty()
+    }
+
+    fn undo(&mut self) -> bool {
+        let Some(previous) = self.undo.pop() else {
+            return false;
+        };
+        self.redo.push(std::mem::replace(&mut self.comp, previous));
+        self.after_history("desfeito.");
+        true
+    }
+
+    fn redo(&mut self) -> bool {
+        let Some(next) = self.redo.pop() else {
+            return false;
+        };
+        self.undo.push(std::mem::replace(&mut self.comp, next));
+        if self.undo.len() > 32 {
+            self.undo.remove(0);
+        }
+        self.after_history("refeito.");
+        true
+    }
+
+    fn after_history(&mut self, status: &str) {
+        self.undo_gesture = None;
+        let live: Vec<u64> = self.comp.layers.iter().map(|l| l.id).collect();
+        self.multi.retain(|id| live.contains(id));
+        if self.selected.map_or(true, |i| i >= self.comp.layers.len()) {
+            self.selected = self.comp.layers.len().checked_sub(1);
+        }
+        if self.selected.is_none() && !self.comp.layers.is_empty() {
+            self.selected = Some(self.comp.layers.len() - 1);
+        }
+        if self.multi.is_empty() {
+            self.multi = self
+                .selected
+                .and_then(|i| self.comp.layers.get(i))
+                .map(|l| vec![l.id])
+                .unwrap_or_default();
+        }
+        self.keysel = None;
+        self.cache.clear();
+        self.revision += 1;
+        self.preview = None;
+        self.playing = false;
+        self.dirty = true;
+        self.discard = false;
+        self.status = Some(status.into());
+    }
+
+    fn unsaved(&self) -> bool {
+        self.dirty && self.rel.is_some() && !self.discard
+    }
+
+    /// The answer to the exit dialog as a state machine, so a unit test can
+    /// hold it: Cancel keeps everything, Save writes, Discard leaves the file
+    /// alone and keeps the automatic save away.
+    fn resolve_leave(&mut self, choice: LeaveChoice, root: &Path) -> LeaveDone {
+        let Some(leave) = self.leave else {
+            return LeaveDone::Stay;
+        };
+        match choice {
+            LeaveChoice::Cancel => {
+                self.leave = None;
+                LeaveDone::Stay
+            }
+            LeaveChoice::Save => {
+                if !self.save_document(root) {
+                    // the dialog stays open, with the error in the status bar
+                    return LeaveDone::Stay;
+                }
+                self.leave = None;
+                LeaveDone::from_leave(leave)
+            }
+            LeaveChoice::Discard => {
+                self.discard = true;
+                self.dirty = false;
+                self.leave = None;
+                LeaveDone::from_leave(leave)
+            }
+        }
+    }
+
+    /// The small modal of the exit: `salvar / descartar / cancelar`.
+    fn leave_dialog(&mut self, ctx: &egui::Context, p: Palette) -> Option<LeaveChoice> {
+        let leave = self.leave?;
+        let mut choice = None;
+        egui::Modal::new(egui::Id::unique("cinema-leave")).show(ctx, |ui| {
+            ui.set_width(420.0);
+            ui.label(
+                RichText::new("salvar antes de sair?")
+                    .font(crate::kit::bold(15.0))
+                    .color(p.text),
+            );
+            ui.add_space(6.0);
+            let name = if self.comp.name.trim().is_empty() {
+                "a composição"
+            } else {
+                self.comp.name.as_str()
+            };
+            ui.label(
+                RichText::new(format!(
+                    "{name} tem alterações que ainda não foram para o disco."
+                ))
+                .size(11.5)
+                .color(p.muted),
+            );
+            if let Some(rel) = &self.rel {
+                ui.label(RichText::new(rel.as_str()).size(9.5).color(p.faint));
+            }
+            if let Some(e) = &self.error {
+                ui.add_space(4.0);
+                ui.label(RichText::new(e.as_str()).size(10.5).color(p.error));
+            }
+            ui.add_space(14.0);
+            ui.horizontal(|ui| {
+                if crate::kit::primary(ui, "salvar", p).clicked() {
+                    choice = Some(LeaveChoice::Save);
+                }
+                if crate::kit::quiet(ui, None, "descartar", p).clicked() {
+                    choice = Some(LeaveChoice::Discard);
+                }
+                if crate::kit::quiet(ui, None, "cancelar", p).clicked() {
+                    choice = Some(LeaveChoice::Cancel);
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let door = match leave {
+                        Leave::Home => "techne",
+                        Leave::Notes => "notas",
+                        Leave::Quit => "fechar",
+                    };
+                    ui.label(
+                        RichText::new(format!("vai para {door} · esc cancela"))
+                            .size(9.0)
+                            .color(p.faint),
+                    );
+                });
+            });
+        });
+        if choice.is_none() && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            choice = Some(LeaveChoice::Cancel);
+        }
+        choice
     }
 
     pub fn open(&mut self, root: &Path, rel: &str) {
@@ -236,6 +499,8 @@ impl Cinema {
                         Err(e) => self.error = Some(e),
                     }
                 }
+                self.clear_history();
+                self.discard = false;
                 self.selected = self.comp.layers.last().map(|_| self.comp.layers.len() - 1);
                 self.multi = self
                     .selected
@@ -285,6 +550,8 @@ impl Cinema {
         // a compositor starts transparent: the checkerboard is the paper
         c.background = [0.0, 0.0, 0.0, 0.0];
         self.comp = c;
+        self.clear_history();
+        self.discard = false;
         self.rel = Some(Comp::rel(name));
         self.selected = None;
         self.multi.clear();
@@ -308,6 +575,8 @@ impl Cinema {
     fn new_comp(&mut self) {
         self.rel = None;
         self.comp = Comp::default();
+        self.clear_history();
+        self.discard = false;
         self.selected = None;
         self.multi.clear();
         self.keysel = None;
@@ -364,6 +633,7 @@ impl Cinema {
     fn bump(&mut self) {
         self.revision += 1;
         self.dirty = true;
+        self.discard = false;
     }
 
     fn ensure_preview(&mut self, ctx: &egui::Context, root: &Path) {
@@ -429,7 +699,7 @@ impl Cinema {
         if self.export.is_some() {
             return;
         }
-        self.save(root);
+        let _ = self.save_document(root);
         if let Some(rel) = self.rel.clone() {
             let comp = self.comp.clone();
             let out_rel = Comp::export_rel(&rel);
@@ -447,6 +717,7 @@ impl Cinema {
 
     fn save_native(&mut self, root: &Path) {
         self.error = None;
+        self.discard = false;
         let content = serde_json::to_value(&self.comp).unwrap_or_default();
         let mut pkg = Package::new(Kind::Cinema, &self.comp.name, content);
         if let Some(rel) = &self.rel {
@@ -489,6 +760,8 @@ impl Cinema {
                 match techne_core::compositor::from_ecproj(&text) {
                     Ok(c) => {
                         self.comp = c;
+                        self.clear_history();
+                        self.discard = false;
                         self.rel = Some(Comp::rel(&self.comp.name));
                         self.selected = self.comp.layers.len().checked_sub(1);
                         self.multi = self
@@ -518,16 +791,15 @@ impl Cinema {
             "Filmes/{}.ecproj",
             techne_core::techne::slug(&self.comp.name)
         );
-        match std::fs::write(
-            root.join(&rel),
-            serde_json::to_vec_pretty(&self.comp.to_ecproj()).unwrap_or_default(),
-        ) {
+        let bytes = serde_json::to_vec_pretty(&self.comp.to_ecproj()).unwrap_or_default();
+        match techne_core::vault::write_atomic_bytes(&root.join(&rel), &bytes) {
             Ok(()) => self.status = Some(format!("EffectCraft: {rel}")),
             Err(e) => self.error = Some(e.to_string()),
         }
     }
 
     fn add_menu_layer(&mut self, kind: LayerKind) {
+        self.push_undo();
         if self.rel.is_none() {
             self.rel = Some(Comp::rel(&self.comp.name));
             self.workspace = Workspace::Composicao;
@@ -555,6 +827,7 @@ impl Cinema {
     }
 
     fn add_text_at(&mut self, pos: [f32; 2]) {
+        self.push_undo();
         let i = self.comp.add(LayerKind::Text {
             text: TextSpec {
                 text: "texto".into(),
@@ -577,6 +850,7 @@ impl Cinema {
     }
 
     fn add_shape_at(&mut self, kind: ShapeKind, center: [f32; 2]) {
+        self.push_undo();
         let fill = [0.36, 0.58, 0.69, 1.0];
         let i = self.comp.add(LayerKind::Shape {
             shape: ShapeSpec {
@@ -605,6 +879,7 @@ impl Cinema {
         let Some(l) = self.comp.layers.get(i).cloned() else {
             return;
         };
+        self.push_undo();
         let mut l = l;
         l.id = self.comp.next_id.max(1);
         self.comp.next_id = l.id + 1;
@@ -625,6 +900,7 @@ impl Cinema {
         if i >= self.comp.layers.len() {
             return;
         }
+        self.push_undo();
         let id = self.comp.layers[i].id;
         self.comp.layers.remove(i);
         self.multi.retain(|x| *x != id);
@@ -642,10 +918,12 @@ impl Cinema {
         let Some(i) = self.selected else { return };
         let j = if up { i + 1 } else { i.saturating_sub(1) };
         if up && i + 1 < self.comp.layers.len() {
+            self.push_undo();
             self.comp.layers.swap(i, j);
             self.selected = Some(j);
             self.bump();
         } else if !up && i > 0 {
+            self.push_undo();
             self.comp.layers.swap(i, j);
             self.selected = Some(j);
             self.bump();
@@ -654,6 +932,10 @@ impl Cinema {
 
     fn mark_in(&mut self) {
         let Some(i) = self.selected else { return };
+        if i >= self.comp.layers.len() {
+            return;
+        }
+        self.push_undo();
         let Some(l) = self.comp.layers.get_mut(i) else {
             return;
         };
@@ -667,6 +949,10 @@ impl Cinema {
 
     fn mark_out(&mut self) {
         let Some(i) = self.selected else { return };
+        if i >= self.comp.layers.len() {
+            return;
+        }
+        self.push_undo();
         let Some(l) = self.comp.layers.get_mut(i) else {
             return;
         };
@@ -682,7 +968,8 @@ impl Cinema {
     }
 
     fn apply_effect(&mut self, effect: Effect) {
-        if let Some(i) = self.selected {
+        if let Some(i) = self.selected.filter(|i| *i < self.comp.layers.len()) {
+            self.push_undo();
             if let Some(l) = self.comp.layers.get_mut(i) {
                 l.effects.push(effect);
                 self.bump();
@@ -782,6 +1069,7 @@ impl Cinema {
         if idxs.is_empty() {
             return;
         }
+        self.push_undo();
         let target = self.target_bounds(root, &idxs);
         for &i in &idxs {
             let b = self
@@ -811,6 +1099,7 @@ impl Cinema {
         if bounds.len() != idxs.len() {
             return;
         }
+        self.push_undo();
         let mut centers: Vec<f32> = bounds
             .iter()
             .map(|b| if horizontal { b.cx } else { b.cy })
@@ -851,6 +1140,7 @@ impl Cinema {
                     .layer_bounds(&self.comp.layers[i], self.time, root)
             })
             .collect();
+        self.push_undo();
         let mut order: Vec<usize> = (0..idxs.len()).collect();
         order.sort_by(|&a, &b| {
             let (x, y) = if horizontal {
@@ -901,6 +1191,7 @@ impl Cinema {
         if idxs.len() < 2 {
             return;
         }
+        self.push_undo();
         let ref_size = {
             let r = &self.comp.layers[idxs[0]];
             let content = self.comp.content_size(r, root);
@@ -924,6 +1215,10 @@ impl Cinema {
 
     fn flip(&mut self, horizontal: bool) {
         let idxs = self.selection();
+        if idxs.is_empty() {
+            return;
+        }
+        self.push_undo();
         for &i in &idxs {
             let local = self.comp.layers[i].local(self.time);
             let mut s = self.comp.layers[i].transform.scale.at(local);
@@ -940,6 +1235,7 @@ impl Cinema {
     /// BeatIt: fill the ruler with the beats of a tempo grid. The markers
     /// are guides, not keys — the snap in the ruler uses them.
     fn make_beats(&mut self) {
+        self.push_undo();
         let bpm = self.bpm.clamp(20.0, 300.0) as f64;
         let step = 60.0 / bpm;
         let mut t = self.beat_offset.max(0.0);
@@ -957,6 +1253,7 @@ impl Cinema {
         if idxs.is_empty() {
             return;
         }
+        self.push_undo();
         let dur = self.quick_dur.clamp(0.05, 30.0) as f64;
         let dir = self.quick_dir;
         let amount = (self.comp.width.min(self.comp.height) as f32 * 0.12).max(48.0);
@@ -1207,7 +1504,17 @@ impl Cinema {
         let mut mark_in = false;
         let mut mark_out = false;
         let mut save = false;
+        let mut undo = false;
+        let mut redo = false;
         ctx.input_mut(|i| {
+            if i.consume_key(
+                egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+                egui::Key::Z,
+            ) {
+                redo = true;
+            } else if i.consume_key(egui::Modifiers::COMMAND, egui::Key::Z) {
+                undo = true;
+            }
             if i.consume_key(egui::Modifiers::NONE, egui::Key::Space) {
                 toggle = true;
             }
@@ -1275,8 +1582,15 @@ impl Cinema {
             self.mark_out();
         }
         if save {
-            self.save(root);
-            self.status = Some("composição salva.".into());
+            if self.save_document(root) {
+                self.status = Some("composição salva.".into());
+            }
+        }
+        if undo {
+            self.undo();
+        }
+        if redo {
+            self.redo();
         }
     }
 
@@ -1884,6 +2198,8 @@ impl EffectPreset {
 
 #[derive(Default)]
 struct TopAction {
+    undo: bool,
+    redo: bool,
     save: bool,
     import_ecproj: bool,
     export_ecproj: bool,
@@ -2301,6 +2617,11 @@ fn ease_panel(ui: &mut egui::Ui, c: &mut Cinema, p: Palette) -> bool {
         .on_hover_text("desta propriedade, nesta camada")
         .clicked()
     {
+        c.note_undo(
+            ui.ctx()
+                .memory(|m| m.focused())
+                .unwrap_or_else(|| ui.scope_id().with("ease-panel")),
+        );
         sel.prop.set_all_ease(&mut layer, Some(ease_now));
         sel.prop.set_all_response(&mut layer, resp_now);
         c.comp.layers[i] = layer;
@@ -2308,6 +2629,11 @@ fn ease_panel(ui: &mut egui::Ui, c: &mut Cinema, p: Palette) -> bool {
     }
 
     if touched {
+        c.note_undo(
+            ui.ctx()
+                .memory(|m| m.focused())
+                .unwrap_or_else(|| ui.scope_id().with("ease-panel")),
+        );
         sel.prop.set_ease(&mut layer, sel.index, Some(ease_now));
         sel.prop.set_response(&mut layer, sel.index, resp_now);
         c.comp.layers[i] = layer;
@@ -2737,6 +3063,7 @@ fn quick_panel(ui: &mut egui::Ui, c: &mut Cinema, p: Palette) -> bool {
         }
     });
     if begin || end {
+        c.push_undo();
         for &i in &idxs {
             let l = &mut c.comp.layers[i];
             if begin {
@@ -2790,6 +3117,7 @@ fn quick_panel(ui: &mut egui::Ui, c: &mut Cinema, p: Palette) -> bool {
         changed = true;
     }
     if clear {
+        c.push_undo();
         c.comp.markers.clear();
         c.bump();
         changed = true;
@@ -3233,6 +3561,30 @@ impl Cinema {
                             act.open_project = Some(row.rel.clone());
                         }
                     }
+                }
+            });
+            crate::studios::chrome::menu(ui, "editar", p, |ui| {
+                if crate::kit::menu_entry(
+                    ui,
+                    crate::icons::UNDO_2,
+                    "desfazer",
+                    "⌘Z",
+                    self.can_undo(),
+                    false,
+                    p,
+                ) {
+                    act.undo = true;
+                }
+                if crate::kit::menu_entry(
+                    ui,
+                    crate::icons::REDO_2,
+                    "refazer",
+                    "⌘⇧Z",
+                    self.can_redo(),
+                    false,
+                    p,
+                ) {
+                    act.redo = true;
                 }
             });
             crate::studios::chrome::menu(ui, "camada", p, |ui| {
@@ -4306,6 +4658,11 @@ impl Cinema {
             }
         });
         if changed {
+            self.note_undo(
+                ui.ctx()
+                    .memory(|m| m.focused())
+                    .unwrap_or_else(|| ui.scope_id().with("preview-props")),
+            );
             self.comp.name = name;
             self.comp.width = w.clamp(16, 7680) as u32;
             self.comp.height = h.clamp(16, 4320) as u32;
@@ -4364,6 +4721,7 @@ impl Cinema {
                         if apply {
                             if let Some(i) = self.selected {
                                 let settings = self.light.settings.clone();
+                                self.push_undo();
                                 if let Some(layer) = self.comp.layers.get_mut(i) {
                                     if let Some(Effect::RimLight { settings: s }) = layer
                                         .effects
@@ -4720,6 +5078,11 @@ impl Cinema {
         });
 
         if changed {
+            self.note_undo(
+                ui.ctx()
+                    .memory(|m| m.focused())
+                    .unwrap_or_else(|| ui.scope_id().with("layer-props")),
+            );
             self.comp.layers[i] = layer;
             self.bump();
         }
@@ -4845,6 +5208,11 @@ impl Cinema {
         }
         if changed {
             if let (Some(i), Some(l)) = (self.selected, layer) {
+                self.note_undo(
+                    ui.ctx()
+                        .memory(|m| m.focused())
+                        .unwrap_or_else(|| ui.scope_id().with("effects")),
+                );
                 self.comp.layers[i] = l;
                 self.bump();
             }
@@ -4914,6 +5282,7 @@ impl Cinema {
     fn add_marker(&mut self) {
         let t = self.time.clamp(0.0, self.comp.duration);
         if self.comp.markers.iter().all(|m| (*m - t).abs() > 1e-4) {
+            self.push_undo();
             self.comp.markers.push(t);
             self.comp
                 .markers
@@ -5412,6 +5781,9 @@ impl Cinema {
         }
 
         if let Some(i) = toggle_eye {
+            if self.comp.layers.get(i).is_some() {
+                self.push_undo();
+            }
             if let Some(l) = self.comp.layers.get_mut(i) {
                 l.enabled = !l.enabled;
                 self.bump();
@@ -5562,6 +5934,13 @@ impl Cinema {
 impl App {
     pub(crate) fn cinema_ui(&mut self, st: &mut Studio, ui: &mut egui::Ui) -> bool {
         let p = self.palette;
+        let ctx = ui.ctx().clone();
+        // Closing the window with a dirty composition asks first, instead of
+        // writing it behind the person's back (or losing it).
+        if ctx.input(|i| i.viewport().close_requested()) && st.cinema.unsaved() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            st.cinema.leave = Some(Leave::Quit);
+        }
         let act = header(
             self,
             st,
@@ -5569,18 +5948,16 @@ impl App {
             "cinema studio",
             "composição, keyframes, motion design",
         );
-        if act.back {
-            if let Some(root) = self.vault.as_ref().map(|v| v.root.clone()) {
-                st.cinema.save(&root);
+        if act.back || act.notes {
+            let door = if act.back { Leave::Home } else { Leave::Notes };
+            if st.cinema.unsaved() {
+                st.cinema.leave = Some(door);
+            } else if act.back {
+                st.kind = crate::studios::Kind::Home;
+                return true;
+            } else {
+                return false;
             }
-            st.kind = crate::studios::Kind::Home;
-            return true;
-        }
-        if act.notes {
-            if let Some(root) = self.vault.as_ref().map(|v| v.root.clone()) {
-                st.cinema.save(&root);
-            }
-            return false;
         }
         let Some(root) = self.vault.as_ref().map(|v| v.root.clone()) else {
             return true;
@@ -5676,6 +6053,12 @@ impl App {
         if changed {
             st.cinema.bump();
         }
+        if top.undo {
+            st.cinema.undo();
+        }
+        if top.redo {
+            st.cinema.redo();
+        }
         if let Some(rel) = open_project {
             st.cinema.open(&root, &rel);
         }
@@ -5712,8 +6095,9 @@ impl App {
             st.cinema.new_comp();
         }
         if top.save {
-            st.cinema.save(&root);
-            st.cinema.status = Some("composição salva.".into());
+            if st.cinema.save_document(&root) {
+                st.cinema.status = Some("composição salva.".into());
+            }
         }
         if top.save_native {
             st.cinema.save_native(&root);
@@ -5748,6 +6132,15 @@ impl App {
             } else {
                 "vídeo baixado para a pasta escolhida.".into()
             });
+        }
+        st.cinema.settle_undo_gesture(&ctx);
+        if let Some(choice) = st.cinema.leave_dialog(&ctx, p) {
+            match st.cinema.resolve_leave(choice, &root) {
+                LeaveDone::Stay => {}
+                LeaveDone::Home => st.kind = crate::studios::Kind::Home,
+                LeaveDone::Notes => return false,
+                LeaveDone::Quit => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            }
         }
         true
     }
@@ -5999,5 +6392,202 @@ mod tests {
             .expect("o pacote aparece no projeto");
         assert_eq!((row.width, row.height), (1920, 1080));
         assert!((row.duration - 6.0).abs() < 1e-9);
+    }
+
+    fn cine_uma_camada() -> Cinema {
+        let mut c = Cinema::default();
+        c.comp = Comp::new("undo", 640, 360, 30.0, 5.0);
+        let i = c.comp.add(LayerKind::Solid {
+            color: [0.8, 0.2, 0.2],
+        });
+        c.comp.layers[i].transform.position = Animated::new([320.0, 180.0]);
+        c.selected = Some(i);
+        c.multi = vec![c.comp.layers[i].id];
+        c
+    }
+
+    #[test]
+    fn desfazer_e_refazer_transform_chave_e_efeito() {
+        let mut c = cine_uma_camada();
+        let original = c.comp.layers[0].transform.position.at(0.0);
+
+        c.push_undo();
+        c.comp.layers[0].transform.position = Animated::new([10.0, 20.0]);
+        assert!(c.undo(), "há um passo para desfazer");
+        assert_eq!(c.comp.layers[0].transform.position.at(0.0), original);
+        assert!(c.redo(), "e o mesmo passo para refazer");
+        assert_eq!(
+            c.comp.layers[0].transform.position.at(0.0),
+            [10.0, 20.0]
+        );
+
+        c.push_undo();
+        key_with_ease(
+            &mut c.comp.layers[0].opacity,
+            0.0,
+            0.0,
+            Interp::EaseInOut,
+            EaseCurve::EASE_IN_OUT,
+        );
+        key_with_ease(
+            &mut c.comp.layers[0].opacity,
+            1.0,
+            100.0,
+            Interp::EaseInOut,
+            EaseCurve::EASE_IN_OUT,
+        );
+        assert_eq!(c.comp.layers[0].opacity.keys.len(), 2);
+        assert!(c.undo());
+        assert!(c.comp.layers[0].opacity.keys.is_empty(), "a chave sai");
+        assert!(c.redo());
+        assert_eq!(c.comp.layers[0].opacity.keys.len(), 2);
+        assert!(c.comp.layers[0].opacity.keys[0].ease.is_some());
+
+        c.apply_effect(EffectPreset::Blur.effect());
+        assert_eq!(c.comp.layers[0].effects.len(), 1);
+        assert!(c.undo());
+        assert!(c.comp.layers[0].effects.is_empty(), "o efeito sai");
+    }
+
+    #[test]
+    fn o_gesto_de_arrasto_e_um_passo_so_de_undo() {
+        let mut c = cine_uma_camada();
+        let id = egui::Id::unique("gesto-de-arrasto");
+        c.note_undo(id);
+        for x in 0..20 {
+            c.comp.layers[0].transform.position = Animated::new([x as f32, 0.0]);
+            c.note_undo(id);
+        }
+        assert_eq!(c.undo.len(), 1, "20 frames de arrasto = um desfazer");
+        // the pointer came up: the next drag is its own step
+        c.undo_gesture = None;
+        c.note_undo(id);
+        c.comp.layers[0].transform.position = Animated::new([99.0, 99.0]);
+        assert_eq!(c.undo.len(), 2);
+    }
+
+    #[test]
+    fn a_pilha_de_undo_guarda_so_as_ultimas_32_edicoes() {
+        let mut c = cine_uma_camada();
+        for n in 0..40 {
+            c.comp.layers[0].name = format!("camada {n}");
+            c.push_undo();
+        }
+        assert_eq!(c.undo.len(), 32);
+        let mut steps = 0;
+        while c.undo() {
+            steps += 1;
+        }
+        assert_eq!(steps, 32);
+    }
+
+    #[test]
+    fn desfazer_uma_exclusao_devolve_a_camada_e_a_selecao() {
+        let mut c = cine_uma_camada();
+        c.add_menu_layer(LayerKind::Solid {
+            color: [0.2, 0.8, 0.2],
+        });
+        c.selected = Some(0);
+        c.multi = vec![c.comp.layers[0].id];
+        c.delete_selected();
+        assert_eq!(c.comp.layers.len(), 1);
+        assert!(c.undo());
+        assert_eq!(c.comp.layers.len(), 2);
+        assert!(c.selected.is_some());
+    }
+
+    /// If the write cannot happen (a plain file where the folder should be),
+    /// the old document must survive whole and no temp file may be left.
+    #[test]
+    fn o_save_atomico_preserva_o_documento_antigo_quando_falha() {
+        let d = tempfile::tempdir().unwrap();
+        let mut c = Cinema::default();
+        c.create(d.path(), "atomico", 640, 360, 30.0, 5.0);
+        let rel = c.rel.clone().unwrap();
+        let path = d.path().join(&rel);
+        let before = std::fs::read_to_string(&path).unwrap();
+
+        let blocker = d.path().join("blocker");
+        std::fs::write(&blocker, "documento antigo").unwrap();
+        c.rel = Some("blocker/novo.comp.json".into());
+        assert!(!c.save_document(d.path()), "o save falha");
+        assert_eq!(
+            std::fs::read_to_string(&blocker).unwrap(),
+            "documento antigo",
+            "o arquivo no caminho continua inteiro"
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+
+        // the package takes the same road
+        let pkg = Package::new(Kind::Cinema, "x", serde_json::json!({}));
+        assert!(pkg.save(&blocker.join("filme.tcinema")).is_err());
+        assert_eq!(std::fs::read_to_string(&blocker).unwrap(), "documento antigo");
+
+        // an invalid old file is replaced whole by a valid one
+        std::fs::write(&path, "lixo inválido").unwrap();
+        c.rel = Some(rel.clone());
+        assert!(c.save_document(d.path()));
+        assert!(Comp::load(d.path(), &rel).is_ok());
+        assert_ne!(std::fs::read_to_string(&path).unwrap(), "lixo inválido");
+
+        let leftovers: Vec<_> = std::fs::read_dir(d.path().join("Filmes"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with(".techne-"))
+            .collect();
+        assert!(leftovers.is_empty(), "restos: {leftovers:?}");
+    }
+
+    #[test]
+    fn o_dialogo_de_saida_salva_descarta_ou_cancela_sem_perder_estado() {
+        let d = tempfile::tempdir().unwrap();
+        let mut c = Cinema::default();
+        c.create(d.path(), "dialogo", 640, 360, 30.0, 5.0);
+        let rel = c.rel.clone().unwrap();
+        let path = d.path().join(&rel);
+        let baseline = std::fs::read_to_string(&path).unwrap();
+
+        c.add_menu_layer(LayerKind::Solid {
+            color: [0.1, 0.2, 0.9],
+        });
+        assert_eq!(c.comp.layers.len(), 1);
+        assert!(c.dirty);
+
+        c.leave = Some(Leave::Home);
+        assert_eq!(
+            c.resolve_leave(LeaveChoice::Cancel, d.path()),
+            LeaveDone::Stay
+        );
+        assert!(c.leave.is_none(), "cancelar fecha o diálogo");
+        assert!(c.dirty, "e mantém o trabalho");
+        assert_eq!(c.comp.layers.len(), 1, "sem perder o estado");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), baseline);
+
+        c.leave = Some(Leave::Home);
+        assert_eq!(
+            c.resolve_leave(LeaveChoice::Discard, d.path()),
+            LeaveDone::Home
+        );
+        assert!(!c.dirty);
+        assert!(c.discard, "o save automático fica proibido");
+        c.save(d.path());
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            baseline,
+            "descartar não escreve"
+        );
+
+        c.bump();
+        c.leave = Some(Leave::Notes);
+        assert_eq!(
+            c.resolve_leave(LeaveChoice::Save, d.path()),
+            LeaveDone::Notes
+        );
+        assert!(!c.dirty);
+        assert!(c.error.is_none(), "{:?}", c.error);
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert_ne!(saved, baseline);
+        assert!(saved.contains("sólido") || saved.contains("camada"));
     }
 }

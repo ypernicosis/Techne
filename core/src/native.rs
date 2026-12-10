@@ -186,8 +186,7 @@ impl Package {
     }
 
     pub fn save(&self, path: &Path) -> Result<(), String> {
-        if let Some(d) = path.parent() { std::fs::create_dir_all(d).map_err(|e| e.to_string())?; }
-        std::fs::write(path, self.to_bytes()).map_err(|e| e.to_string())
+        crate::vault::write_atomic_bytes(path, &self.to_bytes()).map_err(|e| e.to_string())
     }
 
     pub fn load(path: &Path) -> Result<Package, String> {
