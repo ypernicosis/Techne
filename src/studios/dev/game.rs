@@ -86,7 +86,7 @@ impl NodeKind {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct GameNode {
     pub id: u64,
     pub name: String,
@@ -138,7 +138,7 @@ impl GameNode {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
 pub struct GameScene {
     pub name: String,
     pub nodes: Vec<GameNode>,
@@ -389,6 +389,249 @@ impl GameScene {
     }
 }
 
+// ── o play: um runner 2d de verdade ─────────────────────────────────────
+
+/// Pixels per second², px/s and px/s. The demo scene is 960×540, so the
+/// player falls the 54 px to the floor in a bit under half a second.
+pub const GRAVITY: f32 = 1800.0;
+pub const MOVE_SPEED: f32 = 300.0;
+pub const JUMP_SPEED: f32 = 640.0;
+pub const PLAYER_SIZE: (f32, f32) = (46.0, 64.0);
+
+/// What the keyboard (or the screenshot driver) asks for this frame.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PlayInput {
+    pub left: bool,
+    pub right: bool,
+    pub jump: bool,
+}
+
+/// A solid rectangle the player cannot pass. Centred, like the scene nodes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Solid {
+    pub name: String,
+    pub x: f32,
+    pub y: f32,
+    pub hw: f32,
+    pub hh: f32,
+}
+
+impl Solid {
+    fn overlaps(&self, px: f32, py: f32, hw: f32, hh: f32) -> bool {
+        (px - hw) < (self.x + self.hw)
+            && (px + hw) > (self.x - self.hw)
+            && (py - hh) < (self.y + self.hh)
+            && (py + hh) > (self.y - self.hh)
+    }
+}
+
+/// The collision rectangles of a scene: `chao` is a wide floor, `porta` a
+/// door-sized wall, and every `colisao` node its 44×44 box. Positions are in
+/// scene space, parents summed, exactly as the viewport draws them.
+pub fn solids(scene: &GameScene) -> Vec<Solid> {
+    let mut out = Vec::new();
+    for n in &scene.nodes {
+        if !n.visible {
+            continue;
+        }
+        let name = n.name.to_lowercase().replace('ã', "a").replace('á', "a");
+        let (hw, hh) = match (name.as_str(), n.kind) {
+            ("chao", _) | ("floor", _) | ("chão", _) => (210.0 * n.scale, 16.0 * n.scale),
+            ("porta", _) | ("door", _) => (28.0 * n.scale, 48.0 * n.scale),
+            (_, NodeKind::Collision) => (22.0 * n.scale, 22.0 * n.scale),
+            _ => continue,
+        };
+        let (x, y) = scene.world_pos(n.id);
+        out.push(Solid {
+            name: n.name.clone(),
+            x,
+            y,
+            hw,
+            hh,
+        });
+    }
+    out
+}
+
+/// Which node is the player: the one named `player`, else the first sprite.
+pub fn player_id(scene: &GameScene) -> Option<u64> {
+    scene
+        .nodes
+        .iter()
+        .find(|n| n.name.to_lowercase() == "player")
+        .or_else(|| scene.nodes.iter().find(|n| n.kind == NodeKind::Sprite))
+        .map(|n| n.id)
+}
+
+/// What happened in one simulated step, for the output panel.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StepEvents {
+    pub jumped: bool,
+    pub landed: bool,
+    pub blocked: bool,
+}
+
+/// The play state of the game workspace. It owns the simulated position; the
+/// scene (and `Dev/jogo.json`) is only the starting point, so stopping always
+/// brings the player back to where the file put it.
+#[derive(Clone, Debug)]
+pub struct Runner {
+    pub active: bool,
+    pub paused: bool,
+    pub pos: (f32, f32),
+    pub vel: (f32, f32),
+    pub start: (f32, f32),
+    pub on_ground: bool,
+    pub time: f32,
+    pub steps: u64,
+    pub jumps: u32,
+    pub bumps: u32,
+    pub message: String,
+}
+
+impl Default for Runner {
+    fn default() -> Self {
+        Runner {
+            active: false,
+            paused: false,
+            pos: (480.0, 240.0),
+            vel: (0.0, 0.0),
+            start: (480.0, 240.0),
+            on_ground: false,
+            time: 0.0,
+            steps: 0,
+            jumps: 0,
+            bumps: 0,
+            message: String::new(),
+        }
+    }
+}
+
+impl Runner {
+    /// Starts at the player node's world position (the scene is untouched).
+    pub fn start(scene: &GameScene) -> Runner {
+        let pos = player_id(scene)
+            .map(|id| scene.world_pos(id))
+            .unwrap_or((480.0, 240.0));
+        Runner {
+            active: true,
+            paused: false,
+            pos,
+            vel: (0.0, 0.0),
+            start: pos,
+            on_ground: false,
+            time: 0.0,
+            steps: 0,
+            jumps: 0,
+            bumps: 0,
+            message: "play · começou".into(),
+        }
+    }
+
+    /// Stops and resets: the player goes back to the scene position.
+    pub fn stop(&mut self) {
+        self.active = false;
+        self.paused = false;
+        self.pos = self.start;
+        self.vel = (0.0, 0.0);
+        self.on_ground = false;
+        self.time = 0.0;
+        self.steps = 0;
+        self.jumps = 0;
+        self.bumps = 0;
+        self.message = "parado · reset".into();
+    }
+
+    pub fn reset(&mut self) {
+        self.stop();
+    }
+
+    /// One fixed-ish step. `dt` is clamped so a stalled window cannot tunnel
+    /// the player through the floor.
+    pub fn step(&mut self, scene: &GameScene, dt: f32, input: PlayInput) -> StepEvents {
+        let mut ev = StepEvents::default();
+        if !self.active || self.paused {
+            return ev;
+        }
+        let dt = dt.clamp(0.0, 0.05);
+        if dt <= 0.0 {
+            return ev;
+        }
+        self.time += dt;
+        self.steps += 1;
+
+        let dir = input.right as i32 as f32 - input.left as i32 as f32;
+        self.vel.0 = dir * MOVE_SPEED;
+        if input.jump && self.on_ground {
+            self.vel.1 = -JUMP_SPEED;
+            self.on_ground = false;
+            self.jumps += 1;
+            ev.jumped = true;
+        }
+        self.vel.1 += GRAVITY * dt;
+
+        let (hw, hh) = (PLAYER_SIZE.0 / 2.0, PLAYER_SIZE.1 / 2.0);
+        let solids = solids(scene);
+        let was_ground = self.on_ground;
+
+        // horizontal first: a wall stops x, the floor does not block walking
+        self.pos.0 += self.vel.0 * dt;
+        for s in &solids {
+            if s.overlaps(self.pos.0, self.pos.1, hw, hh) {
+                if self.vel.0 > 0.0 {
+                    self.pos.0 = s.x - s.hw - hw;
+                } else if self.vel.0 < 0.0 {
+                    self.pos.0 = s.x + s.hw + hw;
+                }
+                self.vel.0 = 0.0;
+                self.bumps += 1;
+                ev.blocked = true;
+            }
+        }
+
+        // then vertical: landing sets on_ground and zeroes the fall
+        self.pos.1 += self.vel.1 * dt;
+        self.on_ground = false;
+        for s in &solids {
+            if s.overlaps(self.pos.0, self.pos.1, hw, hh) {
+                if self.vel.1 > 0.0 {
+                    self.pos.1 = s.y - s.hh - hh;
+                    self.on_ground = true;
+                } else if self.vel.1 < 0.0 {
+                    self.pos.1 = s.y + s.hh + hh;
+                }
+                self.vel.1 = 0.0;
+            }
+        }
+        if self.on_ground && !was_ground {
+            ev.landed = true;
+        }
+        if ev.jumped {
+            self.message = format!("pulo · {:.1}s", self.time);
+        } else if ev.landed {
+            self.message = format!("pousou · {:.1}s", self.time);
+        } else if ev.blocked {
+            self.message = format!("colisão · {:.1}s", self.time);
+        }
+        ev
+    }
+
+    /// The line the output panel shows while playing.
+    pub fn state(&self) -> String {
+        let chao = if self.on_ground { "no chão" } else { "no ar" };
+        format!(
+            "play · t {:.2}s · player {:.0},{:.0} · vel {:.0},{:.0} · {chao} · {} pulos · {} colisões",
+            self.time,
+            self.pos.0,
+            self.pos.1,
+            self.vel.0,
+            self.vel.1,
+            self.jumps,
+            self.bumps
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -447,5 +690,135 @@ mod tests {
         s.rename(b, "cena");
         assert_eq!(s.node(a).unwrap().name, "cena");
         assert_eq!(s.node(b).unwrap().name, "cena 2");
+    }
+
+    fn run(r: &mut Runner, s: &GameScene, seconds: f32, input: PlayInput) -> StepEvents {
+        let dt = 1.0 / 60.0;
+        let mut all = StepEvents::default();
+        for _ in 0..(seconds / dt).round() as usize {
+            let ev = r.step(s, dt, input);
+            all.jumped |= ev.jumped;
+            all.landed |= ev.landed;
+            all.blocked |= ev.blocked;
+        }
+        all
+    }
+
+    #[test]
+    fn a_gravidade_pousa_o_player_no_chao() {
+        let s = GameScene::demo();
+        let mut r = Runner::start(&s);
+        assert_eq!(r.pos, (360.0, 330.0), "o player começa onde o nó está");
+        let ev = run(&mut r, &s, 1.0, PlayInput::default());
+        assert!(ev.landed, "tinha que pousar no chao");
+        assert!(r.on_ground);
+        assert!((r.pos.1 - 382.0).abs() < 1.0, "pousou em {}", r.pos.1);
+        assert!(r.vel.1.abs() < 1.0);
+        assert_eq!(r.steps, 60);
+    }
+
+    #[test]
+    fn as_setas_movem_e_a_porta_bloqueia() {
+        let s = GameScene::demo();
+        let mut r = Runner::start(&s);
+        run(&mut r, &s, 1.0, PlayInput::default()); // land first
+        let start_x = r.pos.0;
+        let ev = run(
+            &mut r,
+            &s,
+            3.0,
+            PlayInput {
+                right: true,
+                ..Default::default()
+            },
+        );
+        assert!(r.pos.0 > start_x + 100.0, "andou para a direita");
+        assert!(ev.blocked, "a porta tem que barrar");
+        assert!(r.bumps > 0);
+        // a porta fica em x 760, meia largura 28, player meia largura 23
+        assert!((r.pos.0 - 709.0).abs() < 2.0, "parou em {}", r.pos.0);
+        assert!(r.on_ground, "continuou no chão ao encostar na porta");
+    }
+
+    #[test]
+    fn o_pulo_so_acontece_no_chao_e_volta() {
+        let s = GameScene::demo();
+        let mut r = Runner::start(&s);
+        run(&mut r, &s, 1.0, PlayInput::default());
+        assert!(r.on_ground);
+        let jump = PlayInput {
+            jump: true,
+            ..Default::default()
+        };
+        let ev = r.step(&s, 1.0 / 60.0, jump);
+        assert!(ev.jumped);
+        assert!(r.vel.1 < 0.0);
+        assert!(!r.on_ground);
+        // holding jump in the air does not double-jump
+        r.step(&s, 1.0 / 60.0, jump);
+        assert_eq!(r.jumps, 1);
+        let ev = run(&mut r, &s, 2.0, PlayInput::default());
+        assert!(ev.landed);
+        assert!(r.on_ground);
+        assert!(r.vel.1.abs() < 1.0);
+    }
+
+    #[test]
+    fn parar_reseta_a_posicao_do_inicio() {
+        let s = GameScene::demo();
+        let mut r = Runner::start(&s);
+        run(
+            &mut r,
+            &s,
+            1.5,
+            PlayInput {
+                right: true,
+                ..Default::default()
+            },
+        );
+        assert_ne!(r.pos, r.start);
+        r.stop();
+        assert!(!r.active);
+        assert_eq!(r.pos, (360.0, 330.0));
+        assert_eq!(r.vel, (0.0, 0.0));
+        assert_eq!(r.time, 0.0);
+        assert_eq!(r.jumps + r.bumps, 0);
+    }
+
+    #[test]
+    fn pausar_congela_a_simulacao() {
+        let s = GameScene::demo();
+        let mut r = Runner::start(&s);
+        run(&mut r, &s, 0.5, PlayInput::default());
+        r.paused = true;
+        let before = (r.pos, r.time);
+        r.step(
+            &s,
+            1.0 / 60.0,
+            PlayInput {
+                right: true,
+                jump: true,
+                left: false,
+            },
+        );
+        assert_eq!((r.pos, r.time), before);
+        r.paused = false;
+        let ev = r.step(&s, 1.0 / 60.0, PlayInput::default());
+        assert!(!ev.jumped);
+        assert!(r.time > before.1);
+    }
+
+    #[test]
+    fn os_solidos_saem_do_chao_da_porta_e_das_colisoes() {
+        let mut s = GameScene::demo();
+        let nome: Vec<String> = solids(&s).into_iter().map(|x| x.name).collect();
+        assert!(nome.contains(&"chao".to_string()));
+        assert!(nome.contains(&"porta".to_string()));
+        let root = s.nodes.iter().find(|n| n.name == "mundo").unwrap().id;
+        let c = s.add(NodeKind::Collision, Some(root));
+        s.node_mut(c).unwrap().x = 100.0;
+        s.node_mut(c).unwrap().y = 100.0;
+        assert!(solids(&s).iter().any(|x| x.name == "colisao"));
+        assert_eq!(player_id(&s), s.nodes.iter().find(|n| n.name == "player").map(|n| n.id));
     }
 }
