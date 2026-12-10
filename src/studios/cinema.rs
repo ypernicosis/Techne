@@ -1,26 +1,31 @@
-//! Cinema studio: an EffectCraft-style composition, keyframes and render.
+//! Cinema studio: an EffectCraft-shaped dock over the compositor.
 //!
-//! The engine is `techne_core::compositor` (pure Rust, tiny-skia). It imports
-//! EffectCraft `.ecproj` files, plays a preview at the playhead and exports
-//! the composition to MP4 through ffmpeg.
+//! The engine is `techne_core::compositor` (pure Rust, tiny-skia). The screen
+//! keeps the grammar of the compositors we follow — a project bin, a viewer
+//! with a checkerboard and a transport, properties, a searchable effects
+//! panel, a timeline with keys and markers, and a render queue — in the
+//! house's paper, ink and non-photographic blue.
 
 use crate::app::App;
 use crate::studios::{header, Studio};
-use eframe::egui;
+use crate::theme::{mix, Palette};
+use eframe::egui::{self, Color32, FontId, Rect, RichText, Sense, Stroke, Vec2};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
-use techne_core::native::{Kind, Package};
-use techne_core::motion::{AlignEdge, Bounds, EaseCurve, Response, ResponseMode, PRESETS};
 use techne_core::compositor::{
-    Animated, Blend, Comp, Effect, FontFace, Interp, Interpolate, Layer, LayerKind, RenderCache, ShapeKind, ShapeSpec, TextSpec,
+    Animated, Blend, Comp, Effect, FontFace, Interp, Interpolate, Layer, LayerKind, RenderCache,
+    ShapeKind, ShapeSpec, TextSpec,
 };
+use techne_core::motion::{AlignEdge, Bounds, EaseCurve, Response, ResponseMode, PRESETS};
+use techne_core::native::{Kind, Package};
 
 pub struct Cinema {
     pub downloads: crate::studios::download::Downloads,
     pub comp: Comp,
     pub rel: Option<String>,
     pub projects: Vec<String>,
+    pub project_rows: Vec<ProjectRow>,
     pub selected: Option<usize>,
     /// The layers the align and quick panels act on, by id: the command-click
     /// selection EDITKIT made normal.
@@ -44,10 +49,27 @@ pub struct Cinema {
     pub playing: bool,
     /// Fit factor of the viewer (1.0 = fit the window).
     pub zoom: f32,
+    pub pan: Vec2,
     pub safe: bool,
+    pub ruler: bool,
+    pub workspace: Workspace,
+    pub tool: Tool,
+    pub snap: bool,
+    pub project_search: String,
+    pub effect_search: String,
+    pub right_tab: RightTab,
+    pub bottom_tab: BottomTab,
+    pub new_name: String,
+    pub new_w: u32,
+    pub new_h: u32,
+    pub new_fps: f64,
+    pub new_dur: f64,
+    pub tl_start: f64,
+    pub tl_span: f64,
+    pub tl_scroll: f32,
+    pub last_export: Option<String>,
     pub dirty: bool,
     pub status: Option<String>,
-    pub new_name: String,
     #[allow(dead_code)]
     pub exported: bool,
     export: Option<Receiver<Result<PathBuf, String>>>,
@@ -55,8 +77,19 @@ pub struct Cinema {
     cache: RenderCache,
     revision: u64,
     tick: Instant,
-    import_open: bool,
+    draw_start: Option<[f32; 2]>,
     error: Option<String>,
+}
+
+/// A composition in the project bin, with what its columns show.
+#[derive(Clone, Debug)]
+pub struct ProjectRow {
+    pub rel: String,
+    pub name: String,
+    pub kind: &'static str,
+    pub width: u32,
+    pub height: u32,
+    pub duration: f64,
 }
 
 impl Default for Cinema {
@@ -70,11 +103,12 @@ impl Default for Cinema {
             Some("luz") | Some("light") => Tab::Light,
             _ => Tab::Layer,
         };
-        Cinema {
+        let mut c = Cinema {
             downloads: crate::studios::download::Downloads::default(),
             comp: Comp::default(),
             rel: None,
             projects: Vec::new(),
+            project_rows: Vec::new(),
             selected: None,
             multi: Vec::new(),
             tab,
@@ -94,28 +128,58 @@ impl Default for Cinema {
             time: 0.0,
             playing: false,
             zoom: 1.0,
+            pan: Vec2::ZERO,
             safe: false,
+            ruler: true,
+            workspace: Workspace::Inicial,
+            tool: Tool::Select,
+            snap: true,
+            project_search: String::new(),
+            effect_search: String::new(),
+            right_tab: RightTab::Preview,
+            bottom_tab: BottomTab::Timeline,
+            new_name: String::new(),
+            new_w: 1080,
+            new_h: 1920,
+            new_fps: 30.0,
+            new_dur: 5.0,
+            tl_start: 0.0,
+            tl_span: 0.0,
+            tl_scroll: 0.0,
+            last_export: None,
             dirty: false,
             status: None,
-            new_name: String::new(),
             exported: false,
             export: None,
             preview: None,
             cache: RenderCache::default(),
             revision: 1,
             tick: Instant::now(),
-            import_open: false,
+            draw_start: None,
             error: None,
+        };
+        // A composition of study for layout screenshots: three layers, keys on
+        // the playhead and a few markers, made through the same API a hand uses.
+        if std::env::var("TECHNE_CINEMA_DEMO").is_ok() {
+            c.demo();
         }
+        c
     }
 }
 
 impl Cinema {
     pub fn refresh(&mut self, root: &Path) {
         self.projects = Comp::list(root);
+        self.project_rows = self
+            .projects
+            .iter()
+            .take(400)
+            .map(|rel| probe(root, rel))
+            .collect();
     }
 
     pub fn save(&mut self, root: &Path) {
+        self.error = None;
         if let Some(rel) = &self.rel {
             if let Err(e) = self.comp.save(root, rel) {
                 self.error = Some(e);
@@ -126,19 +190,25 @@ impl Cinema {
     }
 
     pub fn open(&mut self, root: &Path, rel: &str) {
+        self.error = None;
         let abs = root.join(rel);
         match std::fs::read_to_string(&abs) {
             Ok(text) => {
                 if rel.to_lowercase().ends_with(".tcinema") {
                     let bytes = std::fs::read(&abs).unwrap_or_default();
-                    match Package::from_bytes(&bytes).and_then(|p| serde_json::from_value::<Comp>(p.content).map_err(|e| e.to_string())) {
+                    match Package::from_bytes(&bytes).and_then(|p| {
+                        serde_json::from_value::<Comp>(p.content).map_err(|e| e.to_string())
+                    }) {
                         Ok(c) => {
                             self.comp = c;
                             self.rel = Some(Comp::rel(&self.comp.name));
                             self.dirty = true;
-                            self.status = Some(format!("Aberto de {rel}."));
+                            self.status = Some(format!("aberto de {rel}."));
                         }
-                        Err(e) => { self.error = Some(e); return; }
+                        Err(e) => {
+                            self.error = Some(e);
+                            return;
+                        }
                     }
                 } else if rel.to_lowercase().ends_with(".ecproj") {
                     match techne_core::compositor::from_ecproj(&text) {
@@ -147,9 +217,13 @@ impl Cinema {
                             self.rel = Some(Comp::rel(&c.name));
                             self.comp = c;
                             self.dirty = true;
-                            self.status = Some(format!("Importado de {rel}; salve como composição do techne."));
+                            self.status = Some(format!(
+                                "importado de {rel}; salve como composição do techne."
+                            ));
                         }
-                        Err(e) => self.error = Some(format!("Não consegui importar o .ecproj: {e}")),
+                        Err(e) => {
+                            self.error = Some(format!("não consegui importar o .ecproj: {e}"))
+                        }
                     }
                 } else {
                     match Comp::load(root, rel) {
@@ -163,36 +237,128 @@ impl Cinema {
                     }
                 }
                 self.selected = self.comp.layers.last().map(|_| self.comp.layers.len() - 1);
-                self.multi = self.selected.and_then(|i| self.comp.layers.get(i)).map(|l| vec![l.id]).unwrap_or_default();
+                self.multi = self
+                    .selected
+                    .and_then(|i| self.comp.layers.get(i))
+                    .map(|l| vec![l.id])
+                    .unwrap_or_default();
                 self.keysel = None;
-                self.time = std::env::var("TECHNE_CINEMA_TIME").ok().and_then(|t| t.parse().ok()).unwrap_or(0.0);
+                self.time = std::env::var("TECHNE_CINEMA_TIME")
+                    .ok()
+                    .and_then(|t| t.parse().ok())
+                    .unwrap_or(0.0);
                 self.playing = false;
                 self.cache.clear();
                 self.revision += 1;
                 self.preview = None;
+                self.tl_start = 0.0;
+                self.tl_span = 0.0;
+                self.tl_scroll = 0.0;
+                self.workspace = Workspace::Composicao;
+                self.right_tab = RightTab::Properties;
             }
             Err(e) => self.error = Some(format!("{rel}: {e}")),
         }
     }
 
-    pub fn create(&mut self, root: &Path, name: &str) {
-        let name = if name.trim().is_empty() { "composição" } else { name.trim() };
-        let mut c = Comp::new(name, 1080, 1920, 30.0, 5.0);
-        c.background = [0.07, 0.07, 0.09, 1.0];
-        let n = c.add(LayerKind::Text { text: TextSpec { text: "techne".into(), size: 160.0, ..Default::default() } });
-        c.layers[n].transform.position = Animated::new([540.0, 960.0]);
+    pub fn create(
+        &mut self,
+        root: &Path,
+        name: &str,
+        width: u32,
+        height: u32,
+        fps: f64,
+        duration: f64,
+    ) {
+        let name = if name.trim().is_empty() {
+            "composição"
+        } else {
+            name.trim()
+        };
+        let mut c = Comp::new(
+            name,
+            width.clamp(16, 7680),
+            height.clamp(16, 4320),
+            fps.clamp(1.0, 120.0),
+            duration.clamp(0.2, 3600.0),
+        );
+        // a compositor starts transparent: the checkerboard is the paper
+        c.background = [0.0, 0.0, 0.0, 0.0];
         self.comp = c;
         self.rel = Some(Comp::rel(name));
-        self.selected = self.comp.layers.len().checked_sub(1);
-        self.multi = self.comp.layers.last().map(|l| vec![l.id]).unwrap_or_default();
+        self.selected = None;
+        self.multi.clear();
         self.keysel = None;
         self.time = 0.0;
         self.dirty = true;
+        self.playing = false;
         self.cache.clear();
         self.revision += 1;
         self.preview = None;
+        self.tl_start = 0.0;
+        self.tl_span = 0.0;
+        self.tl_scroll = 0.0;
+        self.workspace = Workspace::Composicao;
+        self.right_tab = RightTab::Properties;
+        self.bottom_tab = BottomTab::Timeline;
         self.save(root);
         self.refresh(root);
+    }
+
+    fn new_comp(&mut self) {
+        self.rel = None;
+        self.comp = Comp::default();
+        self.selected = None;
+        self.multi.clear();
+        self.keysel = None;
+        self.time = 0.0;
+        self.playing = false;
+        self.preview = None;
+        self.error = None;
+        self.status = None;
+    }
+
+    fn new_from_footage(&mut self, root: &Path) {
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter(
+                "imagens e vídeos",
+                &[
+                    "png", "jpg", "jpeg", "webp", "gif", "mp4", "mov", "mkv", "webm", "m4v",
+                ],
+            )
+            .pick_file()
+        else {
+            return;
+        };
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_lowercase();
+        let video = matches!(ext.as_str(), "mp4" | "mov" | "mkv" | "webm" | "m4v");
+        let (w, h) = if video {
+            (1920, 1080)
+        } else {
+            image::image_dimensions(&path)
+                .map(|(w, h)| (w, h))
+                .unwrap_or((1080, 1920))
+        };
+        let name = path
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "footage".into());
+        self.create(root, &name, w, h, 30.0, 5.0);
+        let kind = if video {
+            LayerKind::Video {
+                path: path.to_string_lossy().into_owned(),
+            }
+        } else {
+            LayerKind::Image {
+                path: path.to_string_lossy().into_owned(),
+            }
+        };
+        self.add_menu_layer(kind);
+        self.save(root);
     }
 
     fn bump(&mut self) {
@@ -201,9 +367,16 @@ impl Cinema {
     }
 
     fn ensure_preview(&mut self, ctx: &egui::Context, root: &Path) {
+        if self.rel.is_none() {
+            return;
+        }
         let t = self.time.clamp(0.0, self.comp.duration);
         let key = (self.revision, (t * 100.0).round() / 100.0);
-        if self.preview.as_ref().is_some_and(|(r, tt, _)| *r == key.0 && (*tt - key.1).abs() < 1e-4) {
+        if self
+            .preview
+            .as_ref()
+            .is_some_and(|(r, tt, _)| *r == key.0 && (*tt - key.1).abs() < 1e-4)
+        {
             return;
         }
         let scale = (720.0 / self.comp.width.max(1) as f32).clamp(0.2, 1.0);
@@ -215,7 +388,12 @@ impl Cinema {
                 if a == 0 {
                     rgba.extend_from_slice(&[0, 0, 0, 0]);
                 } else {
-                    rgba.extend_from_slice(&[((px[0] as u16 * 255) / a).min(255) as u8, ((px[1] as u16 * 255) / a).min(255) as u8, ((px[2] as u16 * 255) / a).min(255) as u8, px[3]]);
+                    rgba.extend_from_slice(&[
+                        ((px[0] as u16 * 255) / a).min(255) as u8,
+                        ((px[1] as u16 * 255) / a).min(255) as u8,
+                        ((px[2] as u16 * 255) / a).min(255) as u8,
+                        px[3],
+                    ]);
                 }
             }
             let img = egui::ColorImage::from_rgba_unmultiplied([w, h], &rgba);
@@ -228,7 +406,8 @@ impl Cinema {
         let Some(rx) = &self.export else { return };
         match rx.try_recv() {
             Ok(Ok(path)) => {
-                self.status = Some(format!("Filme exportado: {}", path.display()));
+                self.last_export = Some(path.display().to_string());
+                self.status = Some(format!("filme exportado: {}", path.display()));
                 self.export = None;
                 self.exported = true;
                 self.refresh(root);
@@ -238,38 +417,277 @@ impl Cinema {
                 self.export = None;
             }
             Err(mpsc::TryRecvError::Disconnected) => {
-                self.error = Some("A exportação terminou sem resposta.".into());
+                self.error = Some("a exportação terminou sem resposta.".into());
                 self.export = None;
             }
             Err(mpsc::TryRecvError::Empty) => {}
         }
     }
 
-    fn busy_add(&mut self, rel: &str) {
-        // the media list owns the bin; a downloaded file is already in the vault
-        if let Some(m) = self.comp.layers.iter_mut().find(|l| l.name == rel) {
-            let _ = m;
+    fn request_export(&mut self, root: &Path) {
+        self.error = None;
+        if self.export.is_some() {
+            return;
+        }
+        self.save(root);
+        if let Some(rel) = self.rel.clone() {
+            let comp = self.comp.clone();
+            let out_rel = Comp::export_rel(&rel);
+            let out = root.join(&out_rel);
+            let root2 = root.to_path_buf();
+            let (tx, rx) = mpsc::channel();
+            self.export = Some(rx);
+            self.status = Some("renderizando o MP4…".into());
+            self.error = None;
+            std::thread::spawn(move || {
+                let _ = tx.send(comp.export(&root2, &rel, &out));
+            });
+        }
+    }
+
+    fn save_native(&mut self, root: &Path) {
+        self.error = None;
+        let content = serde_json::to_value(&self.comp).unwrap_or_default();
+        let mut pkg = Package::new(Kind::Cinema, &self.comp.name, content);
+        if let Some(rel) = &self.rel {
+            pkg = pkg.with_source(rel);
+        }
+        let rel = format!(
+            "Filmes/{}.tcinema",
+            techne_core::techne::slug(&self.comp.name)
+        );
+        match pkg.save(&root.join(&rel)) {
+            Ok(()) => {
+                self.rel = Some(Comp::rel(&self.comp.name));
+                self.status = Some(format!("salvo em {rel}"));
+                self.dirty = false;
+                self.refresh(root);
+            }
+            Err(e) => self.error = Some(e),
+        }
+    }
+
+    fn open_native(&mut self, root: &Path) {
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter("techne cinema", &["tcinema"])
+            .pick_file()
+        {
+            let rel = path
+                .strip_prefix(root)
+                .map(|p| p.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_else(|_| path.to_string_lossy().into_owned());
+            self.open(root, &rel);
+        }
+    }
+
+    fn import_ecproj(&mut self) {
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter("EffectCraft", &["ecproj"])
+            .pick_file()
+        {
+            if let Ok(text) = std::fs::read_to_string(&path) {
+                match techne_core::compositor::from_ecproj(&text) {
+                    Ok(c) => {
+                        self.comp = c;
+                        self.rel = Some(Comp::rel(&self.comp.name));
+                        self.selected = self.comp.layers.len().checked_sub(1);
+                        self.multi = self
+                            .comp
+                            .layers
+                            .last()
+                            .map(|l| vec![l.id])
+                            .unwrap_or_default();
+                        self.keysel = None;
+                        self.time = 0.0;
+                        self.dirty = true;
+                        self.cache.clear();
+                        self.revision += 1;
+                        self.preview = None;
+                        self.tl_start = 0.0;
+                        self.tl_span = 0.0;
+                        self.status = Some(format!("importado de {}", path.display()));
+                    }
+                    Err(e) => self.error = Some(e),
+                }
+            }
+        }
+    }
+
+    fn export_ecproj(&mut self, root: &Path) {
+        let rel = format!(
+            "Filmes/{}.ecproj",
+            techne_core::techne::slug(&self.comp.name)
+        );
+        match std::fs::write(
+            root.join(&rel),
+            serde_json::to_vec_pretty(&self.comp.to_ecproj()).unwrap_or_default(),
+        ) {
+            Ok(()) => self.status = Some(format!("EffectCraft: {rel}")),
+            Err(e) => self.error = Some(e.to_string()),
         }
     }
 
     fn add_menu_layer(&mut self, kind: LayerKind) {
+        if self.rel.is_none() {
+            self.rel = Some(Comp::rel(&self.comp.name));
+            self.workspace = Workspace::Composicao;
+            self.right_tab = RightTab::Properties;
+        }
         let i = self.comp.add(kind);
+        if let Some(l) = self.comp.layers.get_mut(i) {
+            l.transform.position =
+                Animated::new([self.comp.width as f32 / 2.0, self.comp.height as f32 / 2.0]);
+            l.name = format!(
+                "{} {}",
+                l.kind.as_ref().map(LayerKind::label).unwrap_or("camada"),
+                i + 1
+            );
+        }
         self.selected = Some(i);
-        self.multi = self.comp.layers.get(i).map(|l| vec![l.id]).unwrap_or_default();
+        self.multi = self
+            .comp
+            .layers
+            .get(i)
+            .map(|l| vec![l.id])
+            .unwrap_or_default();
+        self.keysel = None;
+        self.bump();
+    }
+
+    fn add_text_at(&mut self, pos: [f32; 2]) {
+        let i = self.comp.add(LayerKind::Text {
+            text: TextSpec {
+                text: "texto".into(),
+                ..Default::default()
+            },
+        });
+        if let Some(l) = self.comp.layers.get_mut(i) {
+            l.transform.position = Animated::new(pos);
+            l.name = "texto".into();
+        }
+        self.selected = Some(i);
+        self.multi = self
+            .comp
+            .layers
+            .get(i)
+            .map(|l| vec![l.id])
+            .unwrap_or_default();
+        self.keysel = None;
+        self.bump();
+    }
+
+    fn add_shape_at(&mut self, kind: ShapeKind, center: [f32; 2]) {
+        let fill = [0.36, 0.58, 0.69, 1.0];
+        let i = self.comp.add(LayerKind::Shape {
+            shape: ShapeSpec {
+                kind,
+                fill,
+                ..Default::default()
+            },
+        });
+        if let Some(l) = self.comp.layers.get_mut(i) {
+            l.transform.position = Animated::new(center);
+            l.name = "forma".into();
+        }
+        self.selected = Some(i);
+        self.multi = self
+            .comp
+            .layers
+            .get(i)
+            .map(|l| vec![l.id])
+            .unwrap_or_default();
+        self.keysel = None;
         self.bump();
     }
 
     fn duplicate_layer(&mut self) {
         let Some(i) = self.selected else { return };
-        let Some(l) = self.comp.layers.get(i).cloned() else { return };
+        let Some(l) = self.comp.layers.get(i).cloned() else {
+            return;
+        };
         let mut l = l;
         l.id = self.comp.next_id.max(1);
         self.comp.next_id = l.id + 1;
         l.name = format!("{} cópia", l.name);
         self.comp.layers.insert(i + 1, l);
         self.selected = Some(i + 1);
-        self.multi = self.comp.layers.get(i + 1).map(|l| vec![l.id]).unwrap_or_default();
+        self.multi = self
+            .comp
+            .layers
+            .get(i + 1)
+            .map(|l| vec![l.id])
+            .unwrap_or_default();
         self.bump();
+    }
+
+    fn delete_selected(&mut self) {
+        let Some(i) = self.selected else { return };
+        if i >= self.comp.layers.len() {
+            return;
+        }
+        let id = self.comp.layers[i].id;
+        self.comp.layers.remove(i);
+        self.multi.retain(|x| *x != id);
+        self.selected = if self.comp.layers.is_empty() {
+            None
+        } else {
+            Some(i.min(self.comp.layers.len() - 1))
+        };
+        self.keysel = None;
+        self.sync_multi();
+        self.bump();
+    }
+
+    fn move_layer(&mut self, up: bool) {
+        let Some(i) = self.selected else { return };
+        let j = if up { i + 1 } else { i.saturating_sub(1) };
+        if up && i + 1 < self.comp.layers.len() {
+            self.comp.layers.swap(i, j);
+            self.selected = Some(j);
+            self.bump();
+        } else if !up && i > 0 {
+            self.comp.layers.swap(i, j);
+            self.selected = Some(j);
+            self.bump();
+        }
+    }
+
+    fn mark_in(&mut self) {
+        let Some(i) = self.selected else { return };
+        let Some(l) = self.comp.layers.get_mut(i) else {
+            return;
+        };
+        let local = (self.time - l.start).max(0.0);
+        l.in_point = local;
+        if l.out_point > 0.0 && l.out_point <= local {
+            l.out_point = local + 0.05;
+        }
+        self.bump();
+    }
+
+    fn mark_out(&mut self) {
+        let Some(i) = self.selected else { return };
+        let Some(l) = self.comp.layers.get_mut(i) else {
+            return;
+        };
+        let local = (self.time - l.start).max(0.0);
+        l.out_point = local.max(l.in_point + 0.05);
+        self.bump();
+    }
+
+    fn step_frames(&mut self, frames: i32) {
+        let step = 1.0 / self.comp.fps.max(1.0);
+        self.time = (self.time + frames as f64 * step).clamp(0.0, self.comp.duration);
+        self.playing = false;
+    }
+
+    fn apply_effect(&mut self, effect: Effect) {
+        if let Some(i) = self.selected {
+            if let Some(l) = self.comp.layers.get_mut(i) {
+                l.effects.push(effect);
+                self.bump();
+            }
+        }
     }
 
     /// The rows the align and quick panels act on: the command-click set, or
@@ -301,7 +719,12 @@ impl Cinema {
             }
         }
         if let Some(k) = self.keysel {
-            let ok = self.comp.layers.iter().find(|l| l.id == k.layer).is_some_and(|l| k.index < k.prop.len_of(l));
+            let ok = self
+                .comp
+                .layers
+                .iter()
+                .find(|l| l.id == k.layer)
+                .is_some_and(|l| k.index < k.prop.len_of(l));
             if !ok {
                 self.keysel = None;
             }
@@ -310,19 +733,32 @@ impl Cinema {
 
     /// Where a layer's content sits on screen; the align panel's unit.
     fn bounds_of(&self, i: usize, root: &Path) -> Option<Bounds> {
-        self.comp.layers.get(i).map(|l| self.comp.layer_bounds(l, self.time, root))
+        self.comp
+            .layers
+            .get(i)
+            .map(|l| self.comp.layer_bounds(l, self.time, root))
     }
 
     fn target_bounds(&self, root: &Path, idxs: &[usize]) -> Bounds {
         let m = self.align_margin.max(0.0);
-        let whole = || Bounds::new(self.comp.width as f32 / 2.0, self.comp.height as f32 / 2.0, (self.comp.width as f32 - m * 2.0).max(1.0), (self.comp.height as f32 - m * 2.0).max(1.0));
+        let whole = || {
+            Bounds::new(
+                self.comp.width as f32 / 2.0,
+                self.comp.height as f32 / 2.0,
+                (self.comp.width as f32 - m * 2.0).max(1.0),
+                (self.comp.height as f32 - m * 2.0).max(1.0),
+            )
+        };
         if self.align_to_selection && idxs.len() > 1 {
             let mut min_x = f32::INFINITY;
             let mut min_y = f32::INFINITY;
             let mut max_x = f32::NEG_INFINITY;
             let mut max_y = f32::NEG_INFINITY;
             for &i in idxs {
-                if let Some(b) = self.bounds_of(i, root).filter(|b| b.w > 0.001 && b.h > 0.001) {
+                if let Some(b) = self
+                    .bounds_of(i, root)
+                    .filter(|b| b.w > 0.001 && b.h > 0.001)
+                {
                     min_x = min_x.min(b.left());
                     min_y = min_y.min(b.top());
                     max_x = max_x.max(b.right());
@@ -330,7 +766,12 @@ impl Cinema {
                 }
             }
             if min_x.is_finite() && min_y.is_finite() {
-                return Bounds::new((min_x + max_x) / 2.0, (min_y + max_y) / 2.0, (max_x - min_x).max(0.0), (max_y - min_y).max(0.0));
+                return Bounds::new(
+                    (min_x + max_x) / 2.0,
+                    (min_y + max_y) / 2.0,
+                    (max_x - min_x).max(0.0),
+                    (max_y - min_y).max(0.0),
+                );
             }
         }
         whole()
@@ -343,11 +784,17 @@ impl Cinema {
         }
         let target = self.target_bounds(root, &idxs);
         for &i in &idxs {
-            let b = self.comp.layer_bounds(&self.comp.layers[i], self.time, root);
+            let b = self
+                .comp
+                .layer_bounds(&self.comp.layers[i], self.time, root);
             let new_c = techne_core::motion::aligned_center(edge, target, [b.w, b.h]);
             let local = self.comp.layers[i].local(self.time);
             let pos = self.comp.layers[i].transform.position.at(local);
-            set_vec2_at(&mut self.comp.layers[i].transform.position, local, [pos[0] + new_c[0] - b.cx, pos[1] + new_c[1] - b.cy]);
+            set_vec2_at(
+                &mut self.comp.layers[i].transform.position,
+                local,
+                [pos[0] + new_c[0] - b.cx, pos[1] + new_c[1] - b.cy],
+            );
         }
         self.bump();
     }
@@ -357,12 +804,21 @@ impl Cinema {
         if idxs.len() < 2 {
             return;
         }
-        let bounds: Vec<Bounds> = idxs.iter().filter_map(|&i| self.bounds_of(i, root)).collect();
+        let bounds: Vec<Bounds> = idxs
+            .iter()
+            .filter_map(|&i| self.bounds_of(i, root))
+            .collect();
         if bounds.len() != idxs.len() {
             return;
         }
-        let mut centers: Vec<f32> = bounds.iter().map(|b| if horizontal { b.cx } else { b.cy }).collect();
-        let sizes: Vec<f32> = bounds.iter().map(|b| if horizontal { b.w } else { b.h }).collect();
+        let mut centers: Vec<f32> = bounds
+            .iter()
+            .map(|b| if horizontal { b.cx } else { b.cy })
+            .collect();
+        let sizes: Vec<f32> = bounds
+            .iter()
+            .map(|b| if horizontal { b.w } else { b.h })
+            .collect();
         if use_gap {
             techne_core::motion::spread(&mut centers, &sizes, self.align_gap);
         } else {
@@ -388,26 +844,54 @@ impl Cinema {
         if idxs.len() < 2 {
             return;
         }
-        let bounds: Vec<Bounds> = idxs.iter().map(|&i| self.comp.layer_bounds(&self.comp.layers[i], self.time, root)).collect();
+        let bounds: Vec<Bounds> = idxs
+            .iter()
+            .map(|&i| {
+                self.comp
+                    .layer_bounds(&self.comp.layers[i], self.time, root)
+            })
+            .collect();
         let mut order: Vec<usize> = (0..idxs.len()).collect();
         order.sort_by(|&a, &b| {
-            let (x, y) = if horizontal { (bounds[a].cx, bounds[b].cx) } else { (bounds[a].cy, bounds[b].cy) };
+            let (x, y) = if horizontal {
+                (bounds[a].cx, bounds[b].cx)
+            } else {
+                (bounds[a].cy, bounds[b].cy)
+            };
             x.partial_cmp(&y).unwrap_or(std::cmp::Ordering::Equal)
         });
         let mut cursor = order
             .iter()
-            .map(|&n| if horizontal { bounds[n].left() } else { bounds[n].top() })
+            .map(|&n| {
+                if horizontal {
+                    bounds[n].left()
+                } else {
+                    bounds[n].top()
+                }
+            })
             .fold(f32::INFINITY, f32::min);
-        let cross = if horizontal { bounds[order[0]].cy } else { bounds[order[0]].cx };
+        let cross = if horizontal {
+            bounds[order[0]].cy
+        } else {
+            bounds[order[0]].cx
+        };
         for n in order {
             let b = bounds[n];
             let size = if horizontal { b.w } else { b.h };
             let along = cursor + size / 2.0;
             cursor += size + self.align_gap;
-            let new_center = if horizontal { [along, cross] } else { [cross, along] };
+            let new_center = if horizontal {
+                [along, cross]
+            } else {
+                [cross, along]
+            };
             let local = self.comp.layers[idxs[n]].local(self.time);
             let pos = self.comp.layers[idxs[n]].transform.position.at(local);
-            set_vec2_at(&mut self.comp.layers[idxs[n]].transform.position, local, [pos[0] + new_center[0] - b.cx, pos[1] + new_center[1] - b.cy]);
+            set_vec2_at(
+                &mut self.comp.layers[idxs[n]].transform.position,
+                local,
+                [pos[0] + new_center[0] - b.cx, pos[1] + new_center[1] - b.cy],
+            );
         }
         self.bump();
     }
@@ -421,7 +905,10 @@ impl Cinema {
             let r = &self.comp.layers[idxs[0]];
             let content = self.comp.content_size(r, root);
             let s = r.transform.scale.at(r.local(self.time));
-            [content[0] * s[0].abs() / 100.0, content[1] * s[1].abs() / 100.0]
+            [
+                content[0] * s[0].abs() / 100.0,
+                content[1] * s[1].abs() / 100.0,
+            ]
         };
         for &i in &idxs[1..] {
             let own = self.comp.content_size(&self.comp.layers[i], root);
@@ -473,7 +960,10 @@ impl Cinema {
         let dur = self.quick_dur.clamp(0.05, 30.0) as f64;
         let dir = self.quick_dir;
         let amount = (self.comp.width.min(self.comp.height) as f32 * 0.12).max(48.0);
-        let base_start = idxs.first().map(|i| self.comp.layers[*i].start).unwrap_or(0.0);
+        let base_start = idxs
+            .first()
+            .map(|i| self.comp.layers[*i].start)
+            .unwrap_or(0.0);
         for (n, &i) in idxs.iter().enumerate() {
             let layer = &mut self.comp.layers[i];
             let base_op = layer.opacity.at(0.0);
@@ -482,20 +972,72 @@ impl Cinema {
             let base_rot = layer.transform.rotation.at(0.0);
             match self.quick {
                 QuickPreset::FadeIn => {
-                    key_with_ease(&mut layer.opacity, 0.0, 0.0, Interp::EaseOut, EaseCurve::EASE_OUT);
-                    key_with_ease(&mut layer.opacity, dur, base_op, Interp::EaseInOut, EaseCurve::EASE_OUT);
+                    key_with_ease(
+                        &mut layer.opacity,
+                        0.0,
+                        0.0,
+                        Interp::EaseOut,
+                        EaseCurve::EASE_OUT,
+                    );
+                    key_with_ease(
+                        &mut layer.opacity,
+                        dur,
+                        base_op,
+                        Interp::EaseInOut,
+                        EaseCurve::EASE_OUT,
+                    );
                 }
                 QuickPreset::FadeOut => {
-                    let local_end = if layer.out_point > 0.0 { layer.out_point } else { self.comp.duration - layer.start };
+                    let local_end = if layer.out_point > 0.0 {
+                        layer.out_point
+                    } else {
+                        self.comp.duration - layer.start
+                    };
                     let t = (local_end - dur).max(0.0);
-                    key_with_ease(&mut layer.opacity, t, base_op, Interp::EaseIn, EaseCurve::EASE_IN);
-                    key_with_ease(&mut layer.opacity, t + dur, 0.0, Interp::EaseInOut, EaseCurve::EASE_IN);
+                    key_with_ease(
+                        &mut layer.opacity,
+                        t,
+                        base_op,
+                        Interp::EaseIn,
+                        EaseCurve::EASE_IN,
+                    );
+                    key_with_ease(
+                        &mut layer.opacity,
+                        t + dur,
+                        0.0,
+                        Interp::EaseInOut,
+                        EaseCurve::EASE_IN,
+                    );
                 }
                 QuickPreset::Pop => {
-                    key_with_ease(&mut layer.opacity, 0.0, 0.0, Interp::EaseOut, EaseCurve::EASE_OUT);
-                    key_with_ease(&mut layer.opacity, dur, base_op, Interp::EaseInOut, EaseCurve::EASE_OUT);
-                    key_with_ease(&mut layer.transform.scale, 0.0, [base_scale[0] * 0.4, base_scale[1] * 0.4], Interp::EaseOut, EaseCurve::BACK_OUT);
-                    key_with_ease(&mut layer.transform.scale, dur, base_scale, Interp::EaseInOut, EaseCurve::BACK_OUT);
+                    key_with_ease(
+                        &mut layer.opacity,
+                        0.0,
+                        0.0,
+                        Interp::EaseOut,
+                        EaseCurve::EASE_OUT,
+                    );
+                    key_with_ease(
+                        &mut layer.opacity,
+                        dur,
+                        base_op,
+                        Interp::EaseInOut,
+                        EaseCurve::EASE_OUT,
+                    );
+                    key_with_ease(
+                        &mut layer.transform.scale,
+                        0.0,
+                        [base_scale[0] * 0.4, base_scale[1] * 0.4],
+                        Interp::EaseOut,
+                        EaseCurve::BACK_OUT,
+                    );
+                    key_with_ease(
+                        &mut layer.transform.scale,
+                        dur,
+                        base_scale,
+                        Interp::EaseInOut,
+                        EaseCurve::BACK_OUT,
+                    );
                 }
                 QuickPreset::Slide => {
                     let off = match dir {
@@ -504,22 +1046,94 @@ impl Cinema {
                         QuickDir::Left => [-amount, 0.0],
                         QuickDir::Right => [amount, 0.0],
                     };
-                    key_with_ease(&mut layer.opacity, 0.0, 0.0, Interp::EaseOut, EaseCurve::EASE_OUT);
-                    key_with_ease(&mut layer.opacity, dur, base_op, Interp::EaseInOut, EaseCurve::EASE_OUT);
-                    key_with_ease(&mut layer.transform.position, 0.0, [base_pos[0] + off[0], base_pos[1] + off[1]], Interp::EaseOut, EaseCurve::BACK_OUT);
-                    key_with_ease(&mut layer.transform.position, dur, base_pos, Interp::EaseInOut, EaseCurve::BACK_OUT);
+                    key_with_ease(
+                        &mut layer.opacity,
+                        0.0,
+                        0.0,
+                        Interp::EaseOut,
+                        EaseCurve::EASE_OUT,
+                    );
+                    key_with_ease(
+                        &mut layer.opacity,
+                        dur,
+                        base_op,
+                        Interp::EaseInOut,
+                        EaseCurve::EASE_OUT,
+                    );
+                    key_with_ease(
+                        &mut layer.transform.position,
+                        0.0,
+                        [base_pos[0] + off[0], base_pos[1] + off[1]],
+                        Interp::EaseOut,
+                        EaseCurve::BACK_OUT,
+                    );
+                    key_with_ease(
+                        &mut layer.transform.position,
+                        dur,
+                        base_pos,
+                        Interp::EaseInOut,
+                        EaseCurve::BACK_OUT,
+                    );
                 }
                 QuickPreset::Spin => {
-                    key_with_ease(&mut layer.opacity, 0.0, 0.0, Interp::EaseOut, EaseCurve::EASE_OUT);
-                    key_with_ease(&mut layer.opacity, dur, base_op, Interp::EaseInOut, EaseCurve::EASE_OUT);
-                    key_with_ease(&mut layer.transform.rotation, 0.0, base_rot - 90.0, Interp::EaseOut, EaseCurve::BACK_OUT);
-                    key_with_ease(&mut layer.transform.rotation, dur, base_rot, Interp::EaseInOut, EaseCurve::BACK_OUT);
+                    key_with_ease(
+                        &mut layer.opacity,
+                        0.0,
+                        0.0,
+                        Interp::EaseOut,
+                        EaseCurve::EASE_OUT,
+                    );
+                    key_with_ease(
+                        &mut layer.opacity,
+                        dur,
+                        base_op,
+                        Interp::EaseInOut,
+                        EaseCurve::EASE_OUT,
+                    );
+                    key_with_ease(
+                        &mut layer.transform.rotation,
+                        0.0,
+                        base_rot - 90.0,
+                        Interp::EaseOut,
+                        EaseCurve::BACK_OUT,
+                    );
+                    key_with_ease(
+                        &mut layer.transform.rotation,
+                        dur,
+                        base_rot,
+                        Interp::EaseInOut,
+                        EaseCurve::BACK_OUT,
+                    );
                 }
                 QuickPreset::Drop => {
-                    key_with_ease(&mut layer.opacity, 0.0, 0.0, Interp::EaseOut, EaseCurve::EASE_OUT);
-                    key_with_ease(&mut layer.opacity, dur, base_op, Interp::EaseInOut, EaseCurve::EASE_OUT);
-                    key_with_ease(&mut layer.transform.position, 0.0, [base_pos[0], base_pos[1] - amount * 1.6], Interp::EaseOut, EaseCurve::BounceOut);
-                    key_with_ease(&mut layer.transform.position, dur, base_pos, Interp::EaseInOut, EaseCurve::BounceOut);
+                    key_with_ease(
+                        &mut layer.opacity,
+                        0.0,
+                        0.0,
+                        Interp::EaseOut,
+                        EaseCurve::EASE_OUT,
+                    );
+                    key_with_ease(
+                        &mut layer.opacity,
+                        dur,
+                        base_op,
+                        Interp::EaseInOut,
+                        EaseCurve::EASE_OUT,
+                    );
+                    key_with_ease(
+                        &mut layer.transform.position,
+                        0.0,
+                        [base_pos[0], base_pos[1] - amount * 1.6],
+                        Interp::EaseOut,
+                        EaseCurve::BounceOut,
+                    );
+                    key_with_ease(
+                        &mut layer.transform.position,
+                        dur,
+                        base_pos,
+                        Interp::EaseInOut,
+                        EaseCurve::BounceOut,
+                    );
                 }
                 QuickPreset::Stagger => {
                     layer.start = base_start + n as f64 * self.quick_step as f64;
@@ -534,6 +1148,263 @@ impl Cinema {
         }
         self.bump();
     }
+
+    fn keys(&self, i: usize) -> Vec<f64> {
+        let Some(l) = self.comp.layers.get(i) else {
+            return Vec::new();
+        };
+        let mut k = Vec::new();
+        for a in [&l.transform.position.keys, &l.transform.scale.keys] {
+            k.extend(a.iter().map(|x| x.time));
+        }
+        k.extend(l.transform.rotation.keys.iter().map(|x| x.time));
+        k.extend(l.opacity.keys.iter().map(|x| x.time));
+        k.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        k.dedup_by(|a, b| (*a - *b).abs() < 1e-6);
+        k
+    }
+
+    fn set_workspace(&mut self, w: Workspace) {
+        self.workspace = w;
+        match w {
+            Workspace::Inicial => {
+                self.right_tab = RightTab::Preview;
+                self.bottom_tab = BottomTab::Timeline;
+            }
+            Workspace::Composicao => {
+                self.right_tab = RightTab::Properties;
+                self.bottom_tab = BottomTab::Timeline;
+                self.tab = Tab::Layer;
+            }
+            Workspace::Animacao => {
+                self.right_tab = RightTab::Properties;
+                self.bottom_tab = BottomTab::Timeline;
+                self.tab = Tab::Curve;
+                let total = self.comp.duration.max(0.1);
+                if self.tl_span <= 0.0 {
+                    self.tl_span = (total / 2.0).max(0.2);
+                    self.tl_start = (self.time - self.tl_span / 2.0)
+                        .clamp(0.0, (total - self.tl_span).max(0.0));
+                }
+            }
+            Workspace::Render => {
+                self.right_tab = RightTab::Preview;
+                self.bottom_tab = BottomTab::Queue;
+            }
+        }
+    }
+
+    fn shortcuts(&mut self, ctx: &egui::Context, root: &Path) {
+        if ctx.egui_wants_keyboard_input() || ctx.any_popup_open() || self.rel.is_none() {
+            return;
+        }
+        let mut toggle = false;
+        let mut frames = 0;
+        let mut home = false;
+        let mut end = false;
+        let mut delete = false;
+        let mut duplicate = false;
+        let mut mark_in = false;
+        let mut mark_out = false;
+        let mut save = false;
+        ctx.input_mut(|i| {
+            if i.consume_key(egui::Modifiers::NONE, egui::Key::Space) {
+                toggle = true;
+            }
+            if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft) {
+                frames -= 1;
+            }
+            if i.consume_key(egui::Modifiers::SHIFT, egui::Key::ArrowLeft) {
+                frames -= 10;
+            }
+            if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight) {
+                frames += 1;
+            }
+            if i.consume_key(egui::Modifiers::SHIFT, egui::Key::ArrowRight) {
+                frames += 10;
+            }
+            if i.consume_key(egui::Modifiers::NONE, egui::Key::Home) {
+                home = true;
+            }
+            if i.consume_key(egui::Modifiers::NONE, egui::Key::End) {
+                end = true;
+            }
+            if i.consume_key(egui::Modifiers::NONE, egui::Key::Delete)
+                || i.consume_key(egui::Modifiers::NONE, egui::Key::Backspace)
+            {
+                delete = true;
+            }
+            if i.consume_key(egui::Modifiers::COMMAND, egui::Key::D) {
+                duplicate = true;
+            }
+            if i.consume_key(egui::Modifiers::NONE, egui::Key::I) {
+                mark_in = true;
+            }
+            if i.consume_key(egui::Modifiers::NONE, egui::Key::O) {
+                mark_out = true;
+            }
+            if i.consume_key(egui::Modifiers::NONE, egui::Key::S) {
+                save = true;
+            }
+        });
+        if toggle {
+            self.playing = !self.playing;
+            self.tick = Instant::now();
+        }
+        if frames != 0 {
+            self.step_frames(frames);
+        }
+        if home {
+            self.time = 0.0;
+            self.playing = false;
+        }
+        if end {
+            self.time = self.comp.duration;
+            self.playing = false;
+        }
+        if delete {
+            self.delete_selected();
+        }
+        if duplicate {
+            self.duplicate_layer();
+        }
+        if mark_in {
+            self.mark_in();
+        }
+        if mark_out {
+            self.mark_out();
+        }
+        if save {
+            self.save(root);
+            self.status = Some("composição salva.".into());
+        }
+    }
+
+    fn demo(&mut self) {
+        let mut c = Comp::new("estudo de cinema", 1920, 1080, 30.0, 6.0);
+        c.background = [0.09, 0.10, 0.12, 1.0];
+        let plane = c.add(LayerKind::Shape {
+            shape: ShapeSpec {
+                kind: ShapeKind::Rect {
+                    w: 980.0,
+                    h: 540.0,
+                    round: 18.0,
+                },
+                fill: [0.36, 0.58, 0.69, 1.0],
+                ..Default::default()
+            },
+        });
+        c.layers[plane].name = "plano azul".into();
+        c.layers[plane].transform.position = Animated::new([960.0, 540.0]);
+        c.layers[plane]
+            .transform
+            .position
+            .set(0.0, [760.0, 540.0], Interp::EaseInOut);
+        c.layers[plane]
+            .transform
+            .position
+            .set(2.0, [960.0, 540.0], Interp::EaseInOut);
+        c.layers[plane].opacity.set(0.0, 0.0, Interp::EaseInOut);
+        c.layers[plane].opacity.set(0.8, 100.0, Interp::EaseInOut);
+
+        let title = c.add(LayerKind::Text {
+            text: TextSpec {
+                text: "cinema".into(),
+                size: 220.0,
+                fill: [0.96, 0.94, 0.89, 1.0],
+                ..Default::default()
+            },
+        });
+        c.layers[title].name = "título".into();
+        c.layers[title].transform.position = Animated::new([960.0, 520.0]);
+        c.layers[title].opacity.set(0.4, 0.0, Interp::EaseInOut);
+        c.layers[title].opacity.set(1.2, 100.0, Interp::EaseInOut);
+        c.layers[title]
+            .transform
+            .scale
+            .set(0.4, [72.0, 72.0], Interp::EaseInOut);
+        c.layers[title]
+            .transform
+            .scale
+            .set(1.2, [100.0, 100.0], Interp::EaseInOut);
+
+        let line = c.add(LayerKind::Shape {
+            shape: ShapeSpec {
+                kind: ShapeKind::Rect {
+                    w: 1080.0,
+                    h: 10.0,
+                    round: 5.0,
+                },
+                fill: [0.96, 0.94, 0.89, 0.9],
+                ..Default::default()
+            },
+        });
+        c.layers[line].name = "linha".into();
+        c.layers[line].transform.position = Animated::new([960.0, 760.0]);
+        c.layers[line]
+            .transform
+            .scale
+            .set(0.0, [0.0, 100.0], Interp::EaseInOut);
+        c.layers[line]
+            .transform
+            .scale
+            .set(1.6, [100.0, 100.0], Interp::EaseInOut);
+
+        c.markers = vec![0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
+        self.comp = c;
+        self.rel = Some(Comp::rel("estudo de cinema"));
+        self.selected = Some(title);
+        self.multi = vec![self.comp.layers[title].id];
+        self.time = std::env::var("TECHNE_CINEMA_TIME")
+            .ok()
+            .and_then(|t| t.parse().ok())
+            .unwrap_or(1.35);
+        self.workspace = Workspace::Composicao;
+        self.right_tab = RightTab::Properties;
+        self.bottom_tab = BottomTab::Timeline;
+        self.tab = Tab::Layer;
+        self.dirty = true;
+        self.status = Some("composição de estudo".into());
+    }
+}
+
+fn probe(root: &Path, rel: &str) -> ProjectRow {
+    let low = rel.to_lowercase();
+    let file = rel.rsplit('/').next().unwrap_or(rel);
+    let (kind, comp) = if low.ends_with(".tcinema") {
+        (
+            "tcinema",
+            std::fs::read(root.join(rel))
+                .ok()
+                .and_then(|b| Package::from_bytes(&b).ok())
+                .and_then(|p| serde_json::from_value::<Comp>(p.content).ok()),
+        )
+    } else if low.ends_with(".ecproj") {
+        (
+            "ecproj",
+            std::fs::read_to_string(root.join(rel))
+                .ok()
+                .and_then(|t| techne_core::compositor::from_ecproj(&t).ok()),
+        )
+    } else {
+        ("comp", Comp::load(root, rel).ok())
+    };
+    let (width, height, duration) = comp
+        .map(|c| (c.width, c.height, c.duration))
+        .unwrap_or((0, 0, 0.0));
+    let name = file
+        .trim_end_matches(".comp.json")
+        .trim_end_matches(".tcinema")
+        .trim_end_matches(".ecproj")
+        .to_string();
+    ProjectRow {
+        rel: rel.to_string(),
+        name,
+        kind,
+        width,
+        height,
+        duration,
+    }
 }
 
 fn set_vec2_at(a: &mut Animated<[f32; 2]>, local: f64, v: [f32; 2]) {
@@ -544,7 +1415,13 @@ fn set_vec2_at(a: &mut Animated<[f32; 2]>, local: f64, v: [f32; 2]) {
     }
 }
 
-fn key_with_ease<T: Copy + Interpolate>(a: &mut Animated<T>, t: f64, v: T, interp: Interp, ease: EaseCurve) {
+fn key_with_ease<T: Copy + Interpolate>(
+    a: &mut Animated<T>,
+    t: f64,
+    v: T,
+    interp: Interp,
+    ease: EaseCurve,
+) {
     a.set(t, v, interp);
     if let Some(k) = a.keys.iter_mut().find(|k| (k.time - t).abs() < 1e-6) {
         k.ease = Some(ease);
@@ -571,6 +1448,108 @@ impl Tab {
             Tab::Align => "alinhar",
             Tab::Quick => "rápido",
             Tab::Light => "luz",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Workspace {
+    Inicial,
+    Composicao,
+    Animacao,
+    Render,
+}
+
+impl Workspace {
+    pub const ALL: [Workspace; 4] = [
+        Workspace::Inicial,
+        Workspace::Composicao,
+        Workspace::Animacao,
+        Workspace::Render,
+    ];
+    pub fn label(self) -> &'static str {
+        match self {
+            Workspace::Inicial => "inicial",
+            Workspace::Composicao => "composição",
+            Workspace::Animacao => "animação",
+            Workspace::Render => "render",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tool {
+    Select,
+    Hand,
+    Zoom,
+    Rect,
+    Ellipse,
+    Pen,
+    Text,
+}
+
+impl Tool {
+    pub const ALL: [Tool; 7] = [
+        Tool::Select,
+        Tool::Hand,
+        Tool::Zoom,
+        Tool::Rect,
+        Tool::Ellipse,
+        Tool::Pen,
+        Tool::Text,
+    ];
+    pub fn label(self) -> &'static str {
+        match self {
+            Tool::Select => "seleção",
+            Tool::Hand => "mão",
+            Tool::Zoom => "zoom",
+            Tool::Rect => "retângulo",
+            Tool::Ellipse => "elipse",
+            Tool::Pen => "caneta",
+            Tool::Text => "texto",
+        }
+    }
+    pub fn icon(self) -> &'static str {
+        match self {
+            Tool::Select => crate::icons::MOUSE_POINTER_2,
+            Tool::Hand => crate::icons::HAND,
+            Tool::Zoom => crate::icons::ZOOM_IN,
+            Tool::Rect => crate::icons::SQUARE,
+            Tool::Ellipse => crate::icons::CIRCLE,
+            Tool::Pen => crate::icons::PEN_TOOL,
+            Tool::Text => crate::icons::TYPE,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RightTab {
+    Preview,
+    Properties,
+}
+
+impl RightTab {
+    pub const ALL: [RightTab; 2] = [RightTab::Preview, RightTab::Properties];
+    pub fn label(self) -> &'static str {
+        match self {
+            RightTab::Preview => "prévia",
+            RightTab::Properties => "propriedades",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BottomTab {
+    Timeline,
+    Queue,
+}
+
+impl BottomTab {
+    pub const ALL: [BottomTab; 2] = [BottomTab::Timeline, BottomTab::Queue];
+    pub fn label(self) -> &'static str {
+        match self {
+            BottomTab::Timeline => "linha do tempo",
+            BottomTab::Queue => "fila de renderização",
         }
     }
 }
@@ -618,14 +1597,30 @@ impl Prop {
     pub fn curve(self, l: &Layer, i: usize) -> EaseCurve {
         match self {
             Prop::Opacity => l.opacity.keys.get(i).map(techne_core::compositor::ease_of),
-            Prop::Position => l.transform.position.keys.get(i).map(techne_core::compositor::ease_of),
-            Prop::Scale => l.transform.scale.keys.get(i).map(techne_core::compositor::ease_of),
-            Prop::Rotation => l.transform.rotation.keys.get(i).map(techne_core::compositor::ease_of),
+            Prop::Position => l
+                .transform
+                .position
+                .keys
+                .get(i)
+                .map(techne_core::compositor::ease_of),
+            Prop::Scale => l
+                .transform
+                .scale
+                .keys
+                .get(i)
+                .map(techne_core::compositor::ease_of),
+            Prop::Rotation => l
+                .transform
+                .rotation
+                .keys
+                .get(i)
+                .map(techne_core::compositor::ease_of),
         }
         .unwrap_or(EaseCurve::EASE_IN_OUT)
     }
 
-    pub fn response(self, l: &Layer, i: usize) -> Option<Response> {        match self {
+    pub fn response(self, l: &Layer, i: usize) -> Option<Response> {
+        match self {
             Prop::Opacity => l.opacity.keys.get(i).and_then(|k| k.response),
             Prop::Position => l.transform.position.keys.get(i).and_then(|k| k.response),
             Prop::Scale => l.transform.scale.keys.get(i).and_then(|k| k.response),
@@ -636,16 +1631,24 @@ impl Prop {
     pub fn set_ease(self, l: &mut Layer, i: usize, e: Option<EaseCurve>) {
         match self {
             Prop::Opacity => {
-                if let Some(k) = l.opacity.keys.get_mut(i) { k.ease = e; }
+                if let Some(k) = l.opacity.keys.get_mut(i) {
+                    k.ease = e;
+                }
             }
             Prop::Position => {
-                if let Some(k) = l.transform.position.keys.get_mut(i) { k.ease = e; }
+                if let Some(k) = l.transform.position.keys.get_mut(i) {
+                    k.ease = e;
+                }
             }
             Prop::Scale => {
-                if let Some(k) = l.transform.scale.keys.get_mut(i) { k.ease = e; }
+                if let Some(k) = l.transform.scale.keys.get_mut(i) {
+                    k.ease = e;
+                }
             }
             Prop::Rotation => {
-                if let Some(k) = l.transform.rotation.keys.get_mut(i) { k.ease = e; }
+                if let Some(k) = l.transform.rotation.keys.get_mut(i) {
+                    k.ease = e;
+                }
             }
         }
     }
@@ -653,16 +1656,24 @@ impl Prop {
     pub fn set_response(self, l: &mut Layer, i: usize, r: Option<Response>) {
         match self {
             Prop::Opacity => {
-                if let Some(k) = l.opacity.keys.get_mut(i) { k.response = r; }
+                if let Some(k) = l.opacity.keys.get_mut(i) {
+                    k.response = r;
+                }
             }
             Prop::Position => {
-                if let Some(k) = l.transform.position.keys.get_mut(i) { k.response = r; }
+                if let Some(k) = l.transform.position.keys.get_mut(i) {
+                    k.response = r;
+                }
             }
             Prop::Scale => {
-                if let Some(k) = l.transform.scale.keys.get_mut(i) { k.response = r; }
+                if let Some(k) = l.transform.scale.keys.get_mut(i) {
+                    k.response = r;
+                }
             }
             Prop::Rotation => {
-                if let Some(k) = l.transform.rotation.keys.get_mut(i) { k.response = r; }
+                if let Some(k) = l.transform.rotation.keys.get_mut(i) {
+                    k.response = r;
+                }
             }
         }
     }
@@ -670,18 +1681,43 @@ impl Prop {
     pub fn set_all_ease(self, l: &mut Layer, e: Option<EaseCurve>) {
         match self {
             Prop::Opacity => l.opacity.keys.iter_mut().for_each(|k| k.ease = e),
-            Prop::Position => l.transform.position.keys.iter_mut().for_each(|k| k.ease = e),
+            Prop::Position => l
+                .transform
+                .position
+                .keys
+                .iter_mut()
+                .for_each(|k| k.ease = e),
             Prop::Scale => l.transform.scale.keys.iter_mut().for_each(|k| k.ease = e),
-            Prop::Rotation => l.transform.rotation.keys.iter_mut().for_each(|k| k.ease = e),
+            Prop::Rotation => l
+                .transform
+                .rotation
+                .keys
+                .iter_mut()
+                .for_each(|k| k.ease = e),
         }
     }
 
     pub fn set_all_response(self, l: &mut Layer, r: Option<Response>) {
         match self {
             Prop::Opacity => l.opacity.keys.iter_mut().for_each(|k| k.response = r),
-            Prop::Position => l.transform.position.keys.iter_mut().for_each(|k| k.response = r),
-            Prop::Scale => l.transform.scale.keys.iter_mut().for_each(|k| k.response = r),
-            Prop::Rotation => l.transform.rotation.keys.iter_mut().for_each(|k| k.response = r),
+            Prop::Position => l
+                .transform
+                .position
+                .keys
+                .iter_mut()
+                .for_each(|k| k.response = r),
+            Prop::Scale => l
+                .transform
+                .scale
+                .keys
+                .iter_mut()
+                .for_each(|k| k.response = r),
+            Prop::Rotation => l
+                .transform
+                .rotation
+                .keys
+                .iter_mut()
+                .for_each(|k| k.response = r),
         }
     }
 }
@@ -706,7 +1742,16 @@ pub enum QuickPreset {
 }
 
 impl QuickPreset {
-    pub const ALL: [QuickPreset; 8] = [QuickPreset::FadeIn, QuickPreset::FadeOut, QuickPreset::Pop, QuickPreset::Slide, QuickPreset::Spin, QuickPreset::Drop, QuickPreset::Stagger, QuickPreset::Clear];
+    pub const ALL: [QuickPreset; 8] = [
+        QuickPreset::FadeIn,
+        QuickPreset::FadeOut,
+        QuickPreset::Pop,
+        QuickPreset::Slide,
+        QuickPreset::Spin,
+        QuickPreset::Drop,
+        QuickPreset::Stagger,
+        QuickPreset::Clear,
+    ];
     pub fn label(self) -> &'static str {
         match self {
             QuickPreset::FadeIn => "aparecer",
@@ -742,7 +1787,12 @@ pub enum QuickDir {
 }
 
 impl QuickDir {
-    pub const ALL: [QuickDir; 4] = [QuickDir::Below, QuickDir::Above, QuickDir::Left, QuickDir::Right];
+    pub const ALL: [QuickDir; 4] = [
+        QuickDir::Below,
+        QuickDir::Above,
+        QuickDir::Left,
+        QuickDir::Right,
+    ];
     pub fn label(self) -> &'static str {
         match self {
             QuickDir::Below => "de baixo",
@@ -753,52 +1803,206 @@ impl QuickDir {
     }
 }
 
-impl Cinema {
-    fn keys(&self, i: usize) -> Vec<f64> {
-        let Some(l) = self.comp.layers.get(i) else { return Vec::new() };
-        let mut k = Vec::new();
-        for a in [&l.transform.position.keys, &l.transform.scale.keys] {
-            k.extend(a.iter().map(|x| x.time));
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EffectPreset {
+    Blur,
+    Glow,
+    Shadow,
+    RimLight,
+    Halftone,
+    TornEdges,
+}
+
+impl EffectPreset {
+    pub const ALL: [EffectPreset; 6] = [
+        EffectPreset::Blur,
+        EffectPreset::Glow,
+        EffectPreset::Shadow,
+        EffectPreset::RimLight,
+        EffectPreset::Halftone,
+        EffectPreset::TornEdges,
+    ];
+    pub fn label(self) -> &'static str {
+        match self {
+            EffectPreset::Blur => "blur",
+            EffectPreset::Glow => "glow",
+            EffectPreset::Shadow => "sombra",
+            EffectPreset::RimLight => "rim light",
+            EffectPreset::Halftone => "retícula",
+            EffectPreset::TornEdges => "bordas rasgadas",
         }
-        k.extend(l.transform.rotation.keys.iter().map(|x| x.time));
-        k.extend(l.opacity.keys.iter().map(|x| x.time));
-        k.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-        k.dedup_by(|a, b| (*a - *b).abs() < 1e-6);
-        k
+    }
+    pub fn hint(self) -> &'static str {
+        match self {
+            EffectPreset::Blur => "desfoque gaussiano",
+            EffectPreset::Glow => "brilho somado",
+            EffectPreset::Shadow => "sombra deslocada",
+            EffectPreset::RimLight => "luz de borda do sprite",
+            EffectPreset::Halftone => "trama de tinta e papel",
+            EffectPreset::TornEdges => "borda rasgada e grão",
+        }
+    }
+    pub fn icon(self) -> &'static str {
+        match self {
+            EffectPreset::Blur => crate::icons::DROPLET,
+            EffectPreset::Glow => crate::icons::SPARKLES,
+            EffectPreset::Shadow => crate::icons::SQUARE,
+            EffectPreset::RimLight => crate::icons::SUN,
+            EffectPreset::Halftone | EffectPreset::TornEdges => crate::icons::FILTER,
+        }
+    }
+    pub fn matches(self, query: &str) -> bool {
+        let q = query.trim().to_lowercase();
+        q.is_empty() || self.label().contains(&q) || self.hint().contains(&q)
+    }
+    pub fn effect(self) -> Effect {
+        match self {
+            EffectPreset::Blur => Effect::Blur { radius: 8.0 },
+            EffectPreset::Glow => Effect::Glow {
+                radius: 20.0,
+                intensity: 0.8,
+                color: [1.0, 1.0, 1.0, 1.0],
+            },
+            EffectPreset::Shadow => Effect::Shadow {
+                radius: 12.0,
+                dx: 8.0,
+                dy: 10.0,
+                color: [0.0, 0.0, 0.0, 0.7],
+            },
+            EffectPreset::RimLight => Effect::RimLight {
+                settings: techne_core::sprite_light::Settings::default(),
+            },
+            EffectPreset::Halftone => Effect::Halftone {
+                settings: techne_core::halftone::Halftone::default(),
+            },
+            EffectPreset::TornEdges => Effect::TornEdges {
+                settings: techne_core::halftone::TornEdges::default(),
+            },
+        }
     }
 }
 
+#[derive(Default)]
+struct TopAction {
+    save: bool,
+    import_ecproj: bool,
+    export_ecproj: bool,
+    open_native: bool,
+    save_native: bool,
+    export: bool,
+    new_comp: bool,
+    add: Option<LayerKind>,
+    effect: Option<Effect>,
+    duplicate: bool,
+    delete: bool,
+    motion_tab: Option<Tab>,
+    align: Option<AlignEdge>,
+    match_size: bool,
+    flip_h: bool,
+    zoom: Option<f32>,
+    open_project: Option<String>,
+}
+
 fn color_edit(ui: &mut egui::Ui, rgba: &mut [f32; 4]) -> bool {
-    let mut c = egui::Color32::from_rgba_unmultiplied((rgba[0] * 255.0) as u8, (rgba[1] * 255.0) as u8, (rgba[2] * 255.0) as u8, (rgba[3] * 255.0) as u8);
+    let mut c = egui::Color32::from_rgba_unmultiplied(
+        (rgba[0] * 255.0) as u8,
+        (rgba[1] * 255.0) as u8,
+        (rgba[2] * 255.0) as u8,
+        (rgba[3] * 255.0) as u8,
+    );
     let r = ui.color_edit_button_srgba(&mut c);
     if r.changed() {
         let p = c.to_srgba_unmultiplied();
-        *rgba = [p[0] as f32 / 255.0, p[1] as f32 / 255.0, p[2] as f32 / 255.0, p[3] as f32 / 255.0];
+        *rgba = [
+            p[0] as f32 / 255.0,
+            p[1] as f32 / 255.0,
+            p[2] as f32 / 255.0,
+            p[3] as f32 / 255.0,
+        ];
     }
     r.changed()
 }
 
-fn key_button(ui: &mut egui::Ui, a: &mut Animated<f32>, local: f64, p: crate::theme::Palette) -> bool {
+fn stopwatch<T: Copy + Interpolate>(
+    ui: &mut egui::Ui,
+    a: &mut Animated<T>,
+    local: f64,
+    p: Palette,
+) -> bool {
+    let on = a.animated();
+    if crate::kit::icon_button_sized(
+        ui,
+        crate::icons::TIMER,
+        if on { "desligar animação" } else { "animar" },
+        on,
+        p,
+        18.0,
+        11.0,
+    )
+    .clicked()
+    {
+        if on {
+            let v = a.at(local);
+            *a = Animated::new(v);
+        } else {
+            a.set(local, a.at(local), Interp::EaseInOut);
+        }
+        true
+    } else {
+        false
+    }
+}
+
+fn key_toggle<T: Copy + Interpolate>(
+    ui: &mut egui::Ui,
+    a: &mut Animated<T>,
+    local: f64,
+    p: Palette,
+) -> bool {
     let has = a.key_at(local).is_some();
-    let b = if has { crate::kit::quiet(ui, Some(crate::icons::DIAMOND), "chave", p) } else { crate::kit::quiet(ui, Some(crate::icons::DIAMOND), "marcar", p) };
-    let mut changed = false;
-    if b.clicked() {
+    if crate::kit::icon_button_sized(
+        ui,
+        crate::icons::DIAMOND,
+        if has { "remover chave" } else { "marcar chave" },
+        has,
+        p,
+        18.0,
+        11.0,
+    )
+    .clicked()
+    {
         if has {
             a.remove(local);
         } else {
             a.set(local, a.at(local), Interp::EaseInOut);
         }
-        changed = true;
+        true
+    } else {
+        false
     }
-    changed
 }
 
-fn prop_f32(ui: &mut egui::Ui, label: &str, a: &mut Animated<f32>, local: f64, p: crate::theme::Palette, speed: f64) -> bool {
+fn prop_f32(
+    ui: &mut egui::Ui,
+    label: &str,
+    a: &mut Animated<f32>,
+    local: f64,
+    p: Palette,
+    speed: f64,
+) -> bool {
     let mut v = a.at(local);
     let mut changed = false;
     ui.horizontal(|ui| {
-        ui.label(egui::RichText::new(label).size(11.0).color(p.muted));
-        if ui.add(egui::DragValue::new(&mut v).speed(speed)).changed() {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        changed |= stopwatch(ui, a, local, p);
+        ui.add_sized(
+            [52.0, 18.0],
+            egui::Label::new(RichText::new(label).size(10.5).color(p.muted)),
+        );
+        if ui
+            .add_sized([64.0, 18.0], egui::DragValue::new(&mut v).speed(speed))
+            .changed()
+        {
             if a.animated() {
                 a.set(local, v, Interp::EaseInOut);
             } else {
@@ -806,44 +2010,77 @@ fn prop_f32(ui: &mut egui::Ui, label: &str, a: &mut Animated<f32>, local: f64, p
             }
             changed = true;
         }
-        if key_button(ui, a, local, p) {
-            changed = true;
-        }
+        changed |= key_toggle(ui, a, local, p);
         if a.animated() {
-            ui.label(egui::RichText::new(format!("{} chaves", a.keys.len())).size(10.0).color(p.faint));
+            ui.label(
+                RichText::new(format!("{} chaves", a.keys.len()))
+                    .size(9.5)
+                    .color(p.faint),
+            );
         }
     });
     changed
 }
 
-fn prop_vec2(ui: &mut egui::Ui, label: &str, a: &mut Animated<[f32; 2]>, local: f64, p: crate::theme::Palette) -> bool {
+fn prop_vec2(
+    ui: &mut egui::Ui,
+    label: &str,
+    a: &mut Animated<[f32; 2]>,
+    local: f64,
+    p: Palette,
+) -> bool {
     let mut v = a.at(local);
     let mut changed = false;
     ui.horizontal(|ui| {
-        ui.label(egui::RichText::new(label).size(11.0).color(p.muted));
-        if ui.add(egui::DragValue::new(&mut v[0]).speed(1.0)).changed() {
-            if a.animated() { a.set(local, v, Interp::EaseInOut); } else { a.value = v; }
+        ui.spacing_mut().item_spacing.x = 4.0;
+        changed |= stopwatch(ui, a, local, p);
+        ui.add_sized(
+            [52.0, 18.0],
+            egui::Label::new(RichText::new(label).size(10.5).color(p.muted)),
+        );
+        if ui
+            .add_sized([56.0, 18.0], egui::DragValue::new(&mut v[0]).speed(1.0))
+            .changed()
+        {
+            if a.animated() {
+                a.set(local, v, Interp::EaseInOut);
+            } else {
+                a.value = v;
+            }
             changed = true;
         }
-        if ui.add(egui::DragValue::new(&mut v[1]).speed(1.0)).changed() {
-            if a.animated() { a.set(local, v, Interp::EaseInOut); } else { a.value = v; }
+        if ui
+            .add_sized([56.0, 18.0], egui::DragValue::new(&mut v[1]).speed(1.0))
+            .changed()
+        {
+            if a.animated() {
+                a.set(local, v, Interp::EaseInOut);
+            } else {
+                a.value = v;
+            }
             changed = true;
         }
-        let has = a.key_at(local).is_some();
-        if crate::kit::quiet(ui, Some(crate::icons::DIAMOND), if has { "chave" } else { "marcar" }, p).clicked() {
-            if has { a.remove(local); } else { a.set(local, a.at(local), Interp::EaseInOut); }
-            changed = true;
+        changed |= key_toggle(ui, a, local, p);
+        if a.animated() {
+            ui.label(
+                RichText::new(format!("{} chaves", a.keys.len()))
+                    .size(9.5)
+                    .color(p.faint),
+            );
         }
-        if a.animated() { ui.label(egui::RichText::new(format!("{} chaves", a.keys.len())).size(10.0).color(p.faint)); }
     });
     changed
 }
 
 // ── EaseIt, AlignIt, QuickIt ──────────────────────────────────────────────
 
-fn ease_panel(ui: &mut egui::Ui, c: &mut Cinema, p: crate::theme::Palette) -> bool {
+fn ease_panel(ui: &mut egui::Ui, c: &mut Cinema, p: Palette) -> bool {
     let Some(i) = c.selected.filter(|i| *i < c.comp.layers.len()) else {
-        ui.label(egui::RichText::new("escolha uma camada para editar as curvas").size(11.5).color(p.faint));
+        ui.label(
+            RichText::new("escolha uma camada para editar as curvas")
+                .size(11.5)
+                .color(p.faint),
+        );
         return false;
     };
     let mut layer = c.comp.layers[i].clone();
@@ -853,11 +2090,19 @@ fn ease_panel(ui: &mut egui::Ui, c: &mut Cinema, p: crate::theme::Palette) -> bo
     // under the playhead: the panel should never be an empty room.
     if c.keysel.map_or(true, |k| k.layer != layer_id) {
         if let Some(prop) = Prop::ALL.into_iter().find(|p| p.len_of(&layer) > 0) {
-            c.keysel = Some(KeySel { layer: layer_id, prop, index: 0 });
+            c.keysel = Some(KeySel {
+                layer: layer_id,
+                prop,
+                index: 0,
+            });
         }
     }
 
-    ui.label(egui::RichText::new("chaves da camada").font(crate::kit::medium(12.0)).color(p.text));
+    ui.label(
+        RichText::new("chaves da camada")
+            .font(crate::kit::medium(12.0))
+            .color(p.text),
+    );
     ui.add_space(2.0);
     let mut any = false;
     for prop in Prop::ALL {
@@ -867,12 +2112,25 @@ fn ease_panel(ui: &mut egui::Ui, c: &mut Cinema, p: crate::theme::Palette) -> bo
         }
         any = true;
         ui.horizontal_wrapped(|ui| {
-            ui.label(egui::RichText::new(prop.label()).size(10.5).color(p.muted));
+            ui.label(RichText::new(prop.label()).size(10.5).color(p.muted));
             for ki in 0..n {
                 let t = prop.time(&layer, ki).unwrap_or(0.0);
-                let active = c.keysel == Some(KeySel { layer: layer_id, prop, index: ki });
-                if ui.selectable_label(active, egui::RichText::new(format!("{t:.2}")).size(10.0)).on_hover_text(format!("{} em {t:.3}s", prop.label())).clicked() {
-                    c.keysel = Some(KeySel { layer: layer_id, prop, index: ki });
+                let active = c.keysel
+                    == Some(KeySel {
+                        layer: layer_id,
+                        prop,
+                        index: ki,
+                    });
+                if ui
+                    .selectable_label(active, RichText::new(format!("{t:.2}")).size(10.0))
+                    .on_hover_text(format!("{} em {t:.3}s", prop.label()))
+                    .clicked()
+                {
+                    c.keysel = Some(KeySel {
+                        layer: layer_id,
+                        prop,
+                        index: ki,
+                    });
                     c.time = (layer.start + t).clamp(0.0, c.comp.duration);
                 }
             }
@@ -880,12 +2138,19 @@ fn ease_panel(ui: &mut egui::Ui, c: &mut Cinema, p: crate::theme::Palette) -> bo
     }
     if !any {
         ui.add_space(4.0);
-        ui.label(egui::RichText::new("esta camada não tem chaves. Marque uma no inspector ou use um preset no painel rápido.").size(11.0).color(p.faint));
+        ui.label(RichText::new("esta camada não tem chaves. marque uma no inspector ou use um preset no painel rápido.").size(11.0).color(p.faint));
     }
 
-    let Some(sel) = c.keysel.filter(|k| k.layer == layer_id && k.prop.len_of(&layer) > k.index) else {
+    let Some(sel) = c
+        .keysel
+        .filter(|k| k.layer == layer_id && k.prop.len_of(&layer) > k.index)
+    else {
         ui.add_space(6.0);
-        ui.label(egui::RichText::new("escolha uma chave acima para desenhar a curva dela.").size(11.0).color(p.faint));
+        ui.label(
+            RichText::new("escolha uma chave acima para desenhar a curva dela.")
+                .size(11.0)
+                .color(p.faint),
+        );
         return false;
     };
 
@@ -893,9 +2158,13 @@ fn ease_panel(ui: &mut egui::Ui, c: &mut Cinema, p: crate::theme::Palette) -> bo
     crate::kit::hairline(ui, p);
     let time = sel.prop.time(&layer, sel.index).unwrap_or(0.0);
     ui.horizontal(|ui| {
-        ui.label(egui::RichText::new(format!("{} · {:.2}s", sel.prop.label(), time)).font(crate::kit::medium(11.5)).color(p.text));
+        ui.label(
+            RichText::new(format!("{} · {:.2}s", sel.prop.label(), time))
+                .font(crate::kit::medium(11.5))
+                .color(p.text),
+        );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.label(egui::RichText::new("chave de saída").size(9.5).color(p.faint));
+            ui.label(RichText::new("chave de saída").size(9.5).color(p.faint));
         });
     });
 
@@ -905,7 +2174,7 @@ fn ease_panel(ui: &mut egui::Ui, c: &mut Cinema, p: crate::theme::Palette) -> bo
     touched |= curve_widget(ui, &mut ease_now, resp_now, p);
 
     ui.add_space(4.0);
-    ui.label(egui::RichText::new("presets").size(10.0).color(p.faint));
+    ui.label(RichText::new("presets").size(10.0).color(p.faint));
     ui.horizontal_wrapped(|ui| {
         for preset in PRESETS {
             if crate::kit::chip(ui, None, preset.name, ease_now == preset.curve, p).clicked() {
@@ -915,7 +2184,11 @@ fn ease_panel(ui: &mut egui::Ui, c: &mut Cinema, p: crate::theme::Palette) -> bo
         }
     });
     if ease_now.is_bezier() {
-        ui.label(egui::RichText::new("puxe os dois pontos para desenhar a curva").size(9.5).color(p.faint));
+        ui.label(
+            RichText::new("puxe os dois pontos para desenhar a curva")
+                .size(9.5)
+                .color(p.faint),
+        );
     } else if crate::kit::quiet(ui, None, "puxar à mão", p).clicked() {
         ease_now = EaseCurve::EASE_IN_OUT;
         touched = true;
@@ -940,43 +2213,94 @@ fn ease_panel(ui: &mut egui::Ui, c: &mut Cinema, p: crate::theme::Palette) -> bo
     ui.add_space(2.0);
     crate::kit::hairline(ui, p);
     let mut has = resp_now.is_some();
-    if ui.checkbox(&mut has, egui::RichText::new("resposta elástica").size(11.5).color(p.text)).changed() {
-        resp_now = if has { Some(resp_now.unwrap_or_default()) } else { None };
+    if ui
+        .checkbox(
+            &mut has,
+            RichText::new("resposta elástica").size(11.5).color(p.text),
+        )
+        .changed()
+    {
+        resp_now = if has {
+            Some(resp_now.unwrap_or_default())
+        } else {
+            None
+        };
         touched = true;
     }
     if let Some(r) = resp_now.as_mut() {
-        ui.label(egui::RichText::new("a cauda carrega a velocidade de chegada para além da chave.").size(9.5).color(p.faint));
+        ui.label(
+            RichText::new("a cauda carrega a velocidade de chegada para além da chave.")
+                .size(9.5)
+                .color(p.faint),
+        );
         ui.horizontal(|ui| {
-            egui::ComboBox::from_id_salt("ease-response").width(88.0).selected_text(r.mode.label()).show_ui(ui, |ui| {
-                for m in ResponseMode::ALL {
-                    if ui.selectable_label(r.mode == m, m.label()).clicked() {
-                        r.mode = m;
-                        touched = true;
+            egui::ComboBox::from_id_salt("ease-response")
+                .width(88.0)
+                .selected_text(r.mode.label())
+                .show_ui(ui, |ui| {
+                    for m in ResponseMode::ALL {
+                        if ui.selectable_label(r.mode == m, m.label()).clicked() {
+                            r.mode = m;
+                            touched = true;
+                        }
                     }
-                }
-            });
-            ui.label(egui::RichText::new("força").size(10.0).color(p.faint));
-            if ui.add(egui::DragValue::new(&mut r.amount).range(0.0..=100.0).speed(0.5).suffix("%")).changed() {
+                });
+            ui.label(RichText::new("força").size(10.0).color(p.faint));
+            if ui
+                .add(
+                    egui::DragValue::new(&mut r.amount)
+                        .range(0.0..=100.0)
+                        .speed(0.5)
+                        .suffix("%"),
+                )
+                .changed()
+            {
                 touched = true;
             }
         });
         ui.horizontal_wrapped(|ui| {
-            ui.label(egui::RichText::new("freq").size(10.0).color(p.faint));
-            if ui.add(egui::DragValue::new(&mut r.frequency).range(0.1..=12.0).speed(0.02)).changed() {
+            ui.label(RichText::new("freq").size(10.0).color(p.faint));
+            if ui
+                .add(
+                    egui::DragValue::new(&mut r.frequency)
+                        .range(0.1..=12.0)
+                        .speed(0.02),
+                )
+                .changed()
+            {
                 touched = true;
             }
-            ui.label(egui::RichText::new("decai").size(10.0).color(p.faint));
-            if ui.add(egui::DragValue::new(&mut r.decay).range(0.1..=30.0).speed(0.05)).changed() {
+            ui.label(RichText::new("decai").size(10.0).color(p.faint));
+            if ui
+                .add(
+                    egui::DragValue::new(&mut r.decay)
+                        .range(0.1..=30.0)
+                        .speed(0.05),
+                )
+                .changed()
+            {
                 touched = true;
             }
-            ui.label(egui::RichText::new("dura").size(10.0).color(p.faint));
-            if ui.add(egui::DragValue::new(&mut r.duration).range(0.1..=10.0).speed(0.02).suffix(" s")).on_hover_text("10 s significa sem fim").changed() {
+            ui.label(RichText::new("dura").size(10.0).color(p.faint));
+            if ui
+                .add(
+                    egui::DragValue::new(&mut r.duration)
+                        .range(0.1..=10.0)
+                        .speed(0.02)
+                        .suffix(" s"),
+                )
+                .on_hover_text("10 s significa sem fim")
+                .changed()
+            {
                 touched = true;
             }
         });
     }
 
-    if crate::kit::button(ui, None, "aplicar a todas as chaves", p).on_hover_text("desta propriedade, nesta camada").clicked() {
+    if crate::kit::button(ui, None, "aplicar a todas as chaves", p)
+        .on_hover_text("desta propriedade, nesta camada")
+        .clicked()
+    {
         sel.prop.set_all_ease(&mut layer, Some(ease_now));
         sel.prop.set_all_response(&mut layer, resp_now);
         c.comp.layers[i] = layer;
@@ -994,40 +2318,88 @@ fn ease_panel(ui: &mut egui::Ui, c: &mut Cinema, p: crate::theme::Palette) -> bo
 
 /// The curve editor: the bezier under the hand, the response tail beyond the
 /// key, and the grid the whole thing lives on.
-fn curve_widget(ui: &mut egui::Ui, ease: &mut EaseCurve, response: Option<Response>, p: crate::theme::Palette) -> bool {
+fn curve_widget(
+    ui: &mut egui::Ui,
+    ease: &mut EaseCurve,
+    response: Option<Response>,
+    p: Palette,
+) -> bool {
     let height = 138.0;
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), height), egui::Sense::hover());
-    let plot = egui::Rect::from_min_max(rect.min + egui::vec2(10.0, 8.0), rect.max - egui::vec2(10.0, 8.0));
+    let (rect, _) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), height), Sense::hover());
+    let plot = Rect::from_min_max(
+        rect.min + egui::vec2(10.0, 8.0),
+        rect.max - egui::vec2(10.0, 8.0),
+    );
     ui.painter().rect_filled(rect, 6.0, p.bg_secondary);
-    let tail = response.map(|r| r.duration.clamp(0.15, 1.0) as f32).unwrap_or(0.0);
+    let tail = response
+        .map(|r| r.duration.clamp(0.15, 1.0) as f32)
+        .unwrap_or(0.0);
     let span = 1.0 + tail;
     let lo_y = -0.7_f32;
     let hi_y = 1.7_f32;
-    let map = |x: f32, y: f32| egui::pos2(plot.left() + (x / span).clamp(0.0, 1.0) * plot.width(), plot.bottom() - ((y - lo_y) / (hi_y - lo_y)).clamp(0.0, 1.0) * plot.height());
+    let map = |x: f32, y: f32| {
+        egui::pos2(
+            plot.left() + (x / span).clamp(0.0, 1.0) * plot.width(),
+            plot.bottom() - ((y - lo_y) / (hi_y - lo_y)).clamp(0.0, 1.0) * plot.height(),
+        )
+    };
     let unmap = |pos: egui::Pos2| {
         let x = ((pos.x - plot.left()) / plot.width().max(1.0) * span).clamp(0.0, 1.0);
-        let y = lo_y + (1.0 - ((pos.y - plot.top()) / plot.height().max(1.0)).clamp(0.0, 1.0)) * (hi_y - lo_y);
+        let y = lo_y
+            + (1.0 - ((pos.y - plot.top()) / plot.height().max(1.0)).clamp(0.0, 1.0))
+                * (hi_y - lo_y);
         [x, y.clamp(-2.0, 3.0)]
     };
 
     // the response's stretch of time, washed so it reads as after the key
     if tail > 0.0 {
-        let wash = egui::Rect::from_min_max(map(1.0, hi_y), map(1.0 + tail, lo_y));
-        ui.painter().rect_filled(wash, 3.0, crate::theme::veil(p.accent_soft, 0.35));
-        ui.painter().text(wash.center_top() + egui::vec2(0.0, 3.0), egui::Align2::CENTER_TOP, "resposta", egui::FontId::proportional(8.0), p.faint);
+        let wash = Rect::from_min_max(map(1.0, hi_y), map(1.0 + tail, lo_y));
+        ui.painter()
+            .rect_filled(wash, 3.0, crate::theme::veil(p.accent_soft, 0.35));
+        ui.painter().text(
+            wash.center_top() + egui::vec2(0.0, 3.0),
+            egui::Align2::CENTER_TOP,
+            "resposta",
+            egui::FontId::proportional(8.0),
+            p.faint,
+        );
     }
     for k in 0..=4 {
         let x = k as f32 / 4.0;
         let a = map(x, lo_y);
         let b = map(x, hi_y);
-        ui.painter().line_segment([a, b], egui::Stroke::new(0.6_f32, if k == 0 || k == 4 { p.border } else { p.border.linear_multiply(0.6) }));
+        ui.painter().line_segment(
+            [a, b],
+            Stroke::new(
+                0.6_f32,
+                if k == 0 || k == 4 {
+                    p.border
+                } else {
+                    p.border.linear_multiply(0.6)
+                },
+            ),
+        );
     }
     for y in [0.0, 0.5, 1.0] {
         let a = map(0.0, y);
         let b = map(span, y);
-        ui.painter().line_segment([a, b], egui::Stroke::new(0.7_f32, if y == 0.0 || y == 1.0 { p.border } else { p.border.linear_multiply(0.6) }));
+        ui.painter().line_segment(
+            [a, b],
+            Stroke::new(
+                0.7_f32,
+                if y == 0.0 || y == 1.0 {
+                    p.border
+                } else {
+                    p.border.linear_multiply(0.6)
+                },
+            ),
+        );
     }
-    ui.painter().line_segment([map(0.0, 0.0), map(1.0, 1.0)], egui::Stroke::new(0.6_f32, p.faint.linear_multiply(0.35)));
+    ui.painter().line_segment(
+        [map(0.0, 0.0), map(1.0, 1.0)],
+        Stroke::new(0.6_f32, p.faint.linear_multiply(0.35)),
+    );
 
     let mut changed = false;
     if let EaseCurve::Bezier { x1, y1, x2, y2 } = ease {
@@ -1035,10 +2407,16 @@ fn curve_widget(ui: &mut egui::Ui, ease: &mut EaseCurve, response: Option<Respon
         let h2 = map(*x2, *y2);
         let start = map(0.0, 0.0);
         let end = map(1.0, 1.0);
-        ui.painter().line_segment([start, h1], egui::Stroke::new(0.8_f32, p.faint));
-        ui.painter().line_segment([end, h2], egui::Stroke::new(0.8_f32, p.faint));
+        ui.painter()
+            .line_segment([start, h1], Stroke::new(0.8_f32, p.faint));
+        ui.painter()
+            .line_segment([end, h2], Stroke::new(0.8_f32, p.faint));
         let drag = |id: &str, at: egui::Pos2| -> Option<[f32; 2]> {
-            let r = ui.interact(egui::Rect::from_center_size(at, egui::vec2(18.0, 18.0)), ui.scope_id().with(id), egui::Sense::drag());
+            let r = ui.interact(
+                Rect::from_center_size(at, egui::vec2(18.0, 18.0)),
+                ui.scope_id().with(id),
+                Sense::drag(),
+            );
             if r.dragged() || r.clicked() {
                 return r.interact_pointer_pos().map(unmap);
             }
@@ -1062,11 +2440,14 @@ fn curve_widget(ui: &mut egui::Ui, ease: &mut EaseCurve, response: Option<Respon
         let h2 = map(*x2, *y2);
         let start = map(0.0, 0.0);
         let end = map(1.0, 1.0);
-        ui.painter().line_segment([start, h1], egui::Stroke::new(0.8_f32, p.faint));
-        ui.painter().line_segment([end, h2], egui::Stroke::new(0.8_f32, p.faint));
+        ui.painter()
+            .line_segment([start, h1], Stroke::new(0.8_f32, p.faint));
+        ui.painter()
+            .line_segment([end, h2], Stroke::new(0.8_f32, p.faint));
         for pt in [h1, h2] {
             ui.painter().circle_filled(pt, 4.0, p.accent_strong);
-            ui.painter().circle_stroke(pt, 4.0, egui::Stroke::new(1.0_f32, p.bg));
+            ui.painter()
+                .circle_stroke(pt, 4.0, Stroke::new(1.0_f32, p.bg));
         }
     }
 
@@ -1076,7 +2457,10 @@ fn curve_widget(ui: &mut egui::Ui, ease: &mut EaseCurve, response: Option<Respon
         let x = k as f32 / 160.0;
         pts.push(map(x, ease.eval(x)));
     }
-    ui.painter().add(egui::epaint::PathShape::line(pts, egui::Stroke::new(1.7_f32, p.accent_strong)));
+    ui.painter().add(egui::epaint::PathShape::line(
+        pts,
+        Stroke::new(1.7_f32, p.accent_strong),
+    ));
 
     // the tail, drawn at unit velocity
     if let Some(r) = response {
@@ -1086,7 +2470,10 @@ fn curve_widget(ui: &mut egui::Ui, ease: &mut EaseCurve, response: Option<Respon
             let y = 1.0 + (r.wave(t) * r.amount / 100.0).clamp(-0.6, 0.6);
             pts.push(map(1.0 + t, y));
         }
-        ui.painter().add(egui::epaint::PathShape::line(pts, egui::Stroke::new(1.2_f32, p.muted)));
+        ui.painter().add(egui::epaint::PathShape::line(
+            pts,
+            Stroke::new(1.2_f32, p.muted),
+        ));
     }
     for pt in [map(0.0, 0.0), map(1.0, 1.0)] {
         ui.painter().circle_filled(pt, 2.5, p.text);
@@ -1094,7 +2481,7 @@ fn curve_widget(ui: &mut egui::Ui, ease: &mut EaseCurve, response: Option<Respon
     changed
 }
 
-fn align_panel(ui: &mut egui::Ui, c: &mut Cinema, root: &Path, p: crate::theme::Palette) -> bool {
+fn align_panel(ui: &mut egui::Ui, c: &mut Cinema, root: &Path, p: Palette) -> bool {
     let mut changed = false;
     let idxs = c.selection();
     ui.horizontal(|ui| {
@@ -1105,7 +2492,15 @@ fn align_panel(ui: &mut egui::Ui, c: &mut Cinema, root: &Path, p: crate::theme::
             c.align_to_selection = true;
         }
     });
-    ui.label(egui::RichText::new(if c.align_to_selection { "alinha pela caixa de todas as camadas escolhidas" } else { "alinha pela composição, descontada a margem" }).size(9.5).color(p.faint));
+    ui.label(
+        RichText::new(if c.align_to_selection {
+            "alinha pela caixa de todas as camadas escolhidas"
+        } else {
+            "alinha pela composição, descontada a margem"
+        })
+        .size(9.5)
+        .color(p.faint),
+    );
     ui.add_space(4.0);
 
     for row in AlignEdge::GRID {
@@ -1120,14 +2515,27 @@ fn align_panel(ui: &mut egui::Ui, c: &mut Cinema, root: &Path, p: crate::theme::
     }
     ui.add_space(2.0);
     ui.horizontal(|ui| {
-        ui.label(egui::RichText::new("margem").size(10.5).color(p.faint));
+        ui.label(RichText::new("margem").size(10.5).color(p.faint));
         // A UI preference, not a document edit: the next align reads it.
-        ui.add(egui::DragValue::new(&mut c.align_margin).range(0.0..=600.0).speed(0.5).suffix(" px"));
+        ui.add(
+            egui::DragValue::new(&mut c.align_margin)
+                .range(0.0..=600.0)
+                .speed(0.5)
+                .suffix(" px"),
+        );
     });
 
     ui.add_space(4.0);
     crate::kit::hairline(ui, p);
-    ui.label(egui::RichText::new(format!("{} {} na seleção", idxs.len(), if idxs.len() == 1 { "camada" } else { "camadas" })).size(10.0).color(p.faint));
+    ui.label(
+        RichText::new(format!(
+            "{} {} na seleção",
+            idxs.len(),
+            if idxs.len() == 1 { "camada" } else { "camadas" }
+        ))
+        .size(10.0)
+        .color(p.faint),
+    );
     ui.horizontal(|ui| {
         if crate::kit::button(ui, Some(crate::icons::ALIGN_JUSTIFY), "distribuir h", p).clicked() {
             c.distribute_axis(true, false, root);
@@ -1139,8 +2547,16 @@ fn align_panel(ui: &mut egui::Ui, c: &mut Cinema, root: &Path, p: crate::theme::
         }
     });
     ui.horizontal(|ui| {
-        ui.label(egui::RichText::new("vão").size(10.5).color(p.faint));
-        if ui.add(egui::DragValue::new(&mut c.align_gap).range(0.0..=400.0).speed(0.5).suffix(" px")).changed() {}
+        ui.label(RichText::new("vão").size(10.5).color(p.faint));
+        if ui
+            .add(
+                egui::DragValue::new(&mut c.align_gap)
+                    .range(0.0..=400.0)
+                    .speed(0.5)
+                    .suffix(" px"),
+            )
+            .changed()
+        {}
         if crate::kit::quiet(ui, None, "empilhar h", p).clicked() {
             c.stack(true, root);
             changed = true;
@@ -1174,39 +2590,73 @@ fn align_panel(ui: &mut egui::Ui, c: &mut Cinema, root: &Path, p: crate::theme::
         }
     });
     ui.add_space(4.0);
-    ui.label(egui::RichText::new("arraste camadas na lista com ⌘ para alinhar várias.").size(9.5).color(p.faint));
+    ui.label(
+        RichText::new("arraste camadas na lista com ⌘ para alinhar várias.")
+            .size(9.5)
+            .color(p.faint),
+    );
     changed
 }
 
 /// A grid button painted as the thing it does: a frame with a chip on the edge.
-fn align_grid_button(ui: &mut egui::Ui, edge: AlignEdge, p: crate::theme::Palette) -> egui::Response {
-    let (rect, r) = ui.allocate_exact_size(egui::vec2(50.0, 34.0), egui::Sense::click());
+fn align_grid_button(ui: &mut egui::Ui, edge: AlignEdge, p: Palette) -> egui::Response {
+    let (rect, r) = ui.allocate_exact_size(egui::vec2(50.0, 34.0), Sense::click());
     if r.hovered() || r.is_pointer_button_down_on() {
         ui.painter().rect_filled(rect, 5.0, p.bg_hover);
     }
-    let frame = egui::Rect::from_center_size(rect.center(), egui::vec2(30.0, 22.0));
-    ui.painter().rect_stroke(frame, 2.0, egui::Stroke::new(0.8_f32, p.faint), egui::StrokeKind::Inside);
+    let frame = Rect::from_center_size(rect.center(), egui::vec2(30.0, 22.0));
+    ui.painter().rect_stroke(
+        frame,
+        2.0,
+        Stroke::new(0.8_f32, p.faint),
+        egui::StrokeKind::Inside,
+    );
     let chip = egui::vec2(9.0, 6.0);
     let inset = 3.0;
     let x = match edge {
-        AlignEdge::TopLeft | AlignEdge::Left | AlignEdge::BottomLeft => frame.left() + chip.x / 2.0 + inset,
-        AlignEdge::Top | AlignEdge::Center | AlignEdge::Bottom | AlignEdge::CenterH | AlignEdge::CenterV => frame.center().x,
-        AlignEdge::TopRight | AlignEdge::Right | AlignEdge::BottomRight => frame.right() - chip.x / 2.0 - inset,
+        AlignEdge::TopLeft | AlignEdge::Left | AlignEdge::BottomLeft => {
+            frame.left() + chip.x / 2.0 + inset
+        }
+        AlignEdge::Top
+        | AlignEdge::Center
+        | AlignEdge::Bottom
+        | AlignEdge::CenterH
+        | AlignEdge::CenterV => frame.center().x,
+        AlignEdge::TopRight | AlignEdge::Right | AlignEdge::BottomRight => {
+            frame.right() - chip.x / 2.0 - inset
+        }
     };
     let y = match edge {
-        AlignEdge::TopLeft | AlignEdge::Top | AlignEdge::TopRight => frame.top() + chip.y / 2.0 + inset,
-        AlignEdge::Left | AlignEdge::Center | AlignEdge::Right | AlignEdge::CenterH | AlignEdge::CenterV => frame.center().y,
-        AlignEdge::BottomLeft | AlignEdge::Bottom | AlignEdge::BottomRight => frame.bottom() - chip.y / 2.0 - inset,
+        AlignEdge::TopLeft | AlignEdge::Top | AlignEdge::TopRight => {
+            frame.top() + chip.y / 2.0 + inset
+        }
+        AlignEdge::Left
+        | AlignEdge::Center
+        | AlignEdge::Right
+        | AlignEdge::CenterH
+        | AlignEdge::CenterV => frame.center().y,
+        AlignEdge::BottomLeft | AlignEdge::Bottom | AlignEdge::BottomRight => {
+            frame.bottom() - chip.y / 2.0 - inset
+        }
     };
-    let color = if r.hovered() { p.accent_strong } else { p.muted };
-    ui.painter().rect_filled(egui::Rect::from_center_size(egui::pos2(x, y), chip), 1.0, color);
+    let color = if r.hovered() {
+        p.accent_strong
+    } else {
+        p.muted
+    };
+    ui.painter()
+        .rect_filled(Rect::from_center_size(egui::pos2(x, y), chip), 1.0, color);
     r.on_hover_text(edge.label())
 }
 
-fn quick_panel(ui: &mut egui::Ui, c: &mut Cinema, p: crate::theme::Palette) -> bool {
+fn quick_panel(ui: &mut egui::Ui, c: &mut Cinema, p: Palette) -> bool {
     let idxs = c.selection();
     let mut changed = false;
-    ui.label(egui::RichText::new("presets de movimento").font(crate::kit::medium(12.0)).color(p.text));
+    ui.label(
+        RichText::new("presets de movimento")
+            .font(crate::kit::medium(12.0))
+            .color(p.text),
+    );
     ui.add_space(2.0);
     ui.horizontal_wrapped(|ui| {
         for preset in QuickPreset::ALL {
@@ -1215,13 +2665,13 @@ fn quick_panel(ui: &mut egui::Ui, c: &mut Cinema, p: crate::theme::Palette) -> b
             }
         }
     });
-    ui.label(egui::RichText::new(c.quick.hint()).size(9.5).color(p.faint));
+    ui.label(RichText::new(c.quick.hint()).size(9.5).color(p.faint));
     ui.add_space(4.0);
 
     match c.quick {
         QuickPreset::Slide => {
             ui.horizontal_wrapped(|ui| {
-                ui.label(egui::RichText::new("de").size(10.0).color(p.faint));
+                ui.label(RichText::new("de").size(10.0).color(p.faint));
                 for d in QuickDir::ALL {
                     if crate::kit::chip(ui, None, d.label(), c.quick_dir == d, p).clicked() {
                         c.quick_dir = d;
@@ -1231,22 +2681,44 @@ fn quick_panel(ui: &mut egui::Ui, c: &mut Cinema, p: crate::theme::Palette) -> b
         }
         QuickPreset::Stagger => {
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("passo").size(10.5).color(p.faint));
-                ui.add(egui::DragValue::new(&mut c.quick_step).range(0.0..=5.0).speed(0.005).suffix(" s"));
+                ui.label(RichText::new("passo").size(10.5).color(p.faint));
+                ui.add(
+                    egui::DragValue::new(&mut c.quick_step)
+                        .range(0.0..=5.0)
+                        .speed(0.005)
+                        .suffix(" s"),
+                );
             });
         }
         _ => {}
     }
     if !matches!(c.quick, QuickPreset::Stagger | QuickPreset::Clear) {
         ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("duração").size(10.5).color(p.faint));
-            ui.add(egui::DragValue::new(&mut c.quick_dur).range(0.05..=10.0).speed(0.01).suffix(" s"));
+            ui.label(RichText::new("duração").size(10.5).color(p.faint));
+            ui.add(
+                egui::DragValue::new(&mut c.quick_dur)
+                    .range(0.05..=10.0)
+                    .speed(0.01)
+                    .suffix(" s"),
+            );
         });
     }
 
     ui.add_space(4.0);
-    let verb = if c.quick == QuickPreset::Clear { "limpar" } else { "aplicar" };
-    let label = if idxs.is_empty() { verb.to_string() } else { format!("{verb} {} {}", idxs.len(), if idxs.len() == 1 { "camada" } else { "camadas" }) };
+    let verb = if c.quick == QuickPreset::Clear {
+        "limpar"
+    } else {
+        "aplicar"
+    };
+    let label = if idxs.is_empty() {
+        verb.to_string()
+    } else {
+        format!(
+            "{verb} {} {}",
+            idxs.len(),
+            if idxs.len() == 1 { "camada" } else { "camadas" }
+        )
+    };
     if crate::kit::primary(ui, &label, p).clicked() && !idxs.is_empty() {
         c.apply_quick();
         changed = true;
@@ -1281,10 +2753,19 @@ fn quick_panel(ui: &mut egui::Ui, c: &mut Cinema, p: crate::theme::Palette) -> b
     crate::kit::section(ui, "batida", p);
     let total = c.comp.duration;
     ui.horizontal_wrapped(|ui| {
-        ui.label(egui::RichText::new("bpm").size(10.0).color(p.faint));
-        ui.add(egui::DragValue::new(&mut c.bpm).range(20.0..=300.0).speed(0.5));
-        ui.label(egui::RichText::new("início").size(10.0).color(p.faint));
-        ui.add(egui::DragValue::new(&mut c.beat_offset).range(0.0..=total).speed(0.01).suffix(" s"));
+        ui.label(RichText::new("bpm").size(10.0).color(p.faint));
+        ui.add(
+            egui::DragValue::new(&mut c.bpm)
+                .range(20.0..=300.0)
+                .speed(0.5),
+        );
+        ui.label(RichText::new("início").size(10.0).color(p.faint));
+        ui.add(
+            egui::DragValue::new(&mut c.beat_offset)
+                .range(0.0..=total)
+                .speed(0.01)
+                .suffix(" s"),
+        );
     });
     let mut beat = false;
     let mut clear = false;
@@ -1298,7 +2779,11 @@ fn quick_panel(ui: &mut egui::Ui, c: &mut Cinema, p: crate::theme::Palette) -> b
         if crate::kit::chip(ui, None, "ímã", c.snap_beats, p).clicked() {
             c.snap_beats = !c.snap_beats;
         }
-        ui.label(egui::RichText::new(format!("{} marcas", c.comp.markers.len())).size(9.5).color(p.faint));
+        ui.label(
+            RichText::new(format!("{} marcas", c.comp.markers.len()))
+                .size(9.5)
+                .color(p.faint),
+        );
     });
     if beat {
         c.make_beats();
@@ -1309,17 +2794,2781 @@ fn quick_panel(ui: &mut egui::Ui, c: &mut Cinema, p: crate::theme::Palette) -> b
         c.bump();
         changed = true;
     }
-    ui.label(egui::RichText::new("com o ímã, clicar na régua encosta na batida mais próxima.").size(9.5).color(p.faint));
+    ui.label(
+        RichText::new("com o ímã, clicar na régua encosta na batida mais próxima.")
+            .size(9.5)
+            .color(p.faint),
+    );
 
     ui.add_space(4.0);
-    ui.label(egui::RichText::new("para uma entrada limpa: escolha a camada, marque as chaves no inspector e abra a curva.").size(9.5).color(p.faint));
+    ui.label(RichText::new("para uma entrada limpa: escolha a camada, marque as chaves no inspector e abra a curva.").size(9.5).color(p.faint));
     changed
+}
+
+// ── the dock ─────────────────────────────────────────────────────────────
+
+fn panel_frame(p: Palette) -> egui::Frame {
+    egui::Frame::new()
+        .fill(p.bg_secondary)
+        .inner_margin(egui::Margin {
+            left: 8,
+            right: 8,
+            top: 6,
+            bottom: 6,
+        })
+}
+
+fn bar_frame(p: Palette) -> egui::Frame {
+    egui::Frame::new()
+        .fill(p.bg_secondary)
+        .inner_margin(egui::Margin {
+            left: 8,
+            right: 8,
+            top: 2,
+            bottom: 2,
+        })
+}
+
+fn text_tab(ui: &mut egui::Ui, label: &str, on: bool, p: Palette) -> egui::Response {
+    let font = if on {
+        crate::kit::medium(11.5)
+    } else {
+        FontId::proportional(11.5)
+    };
+    let g = ui.fonts_mut(|f| {
+        f.layout_no_wrap(label.to_string(), font, if on { p.text } else { p.muted })
+    });
+    let w = g.size().x + 16.0;
+    let (rect, r) = ui.allocate_exact_size(egui::vec2(w, 22.0), Sense::click());
+    if !ui.is_rect_visible(rect) {
+        return r;
+    }
+    if r.hovered() && !on {
+        ui.painter()
+            .rect_filled(rect.shrink2(egui::vec2(0.0, 2.0)), 5.0, p.bg_hover);
+    }
+    let pos = egui::pos2(
+        rect.center().x - g.size().x / 2.0,
+        rect.center().y - g.size().y / 2.0 - 1.0,
+    );
+    ui.painter()
+        .galley(pos, g, if on { p.text } else { p.muted });
+    if on {
+        let u = Rect::from_min_max(
+            egui::pos2(rect.left() + 4.0, rect.bottom() - 2.0),
+            egui::pos2(rect.right() - 4.0, rect.bottom()),
+        );
+        ui.painter().rect_filled(u, 1.0, p.accent);
+    }
+    if r.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    r
+}
+
+/// The checkerboard of a compositor: two quiet paper greys under the picture.
+fn checker(painter: &egui::Painter, rect: Rect, p: Palette) {
+    let cell = 16.0;
+    let a = mix(p.bg, p.text, 0.035);
+    let b = mix(p.bg, p.text, 0.075);
+    painter.rect_filled(rect, 0.0, a);
+    let cols = (rect.width() / cell).ceil() as i32;
+    let rows = (rect.height() / cell).ceil() as i32;
+    for y in 0..rows {
+        for x in 0..cols {
+            if (x + y) % 2 == 0 {
+                continue;
+            }
+            let min = rect.min + egui::vec2(x as f32 * cell, y as f32 * cell);
+            let c = Rect::from_min_size(min, egui::vec2(cell, cell));
+            painter.rect_filled(c.intersect(rect), 0.0, b);
+        }
+    }
+}
+
+fn draw_texture(painter: &egui::Painter, rect: Rect, tex: &egui::TextureHandle) {
+    painter.add(
+        egui::epaint::RectShape::filled(rect, 0.0, Color32::WHITE).with_texture(
+            tex.id(),
+            Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+        ),
+    );
+}
+
+fn to_comp(pos: egui::Pos2, frame: Rect, w: f32, h: f32) -> [f32; 2] {
+    let x = ((pos.x - frame.left()) / frame.width().max(1.0)).clamp(0.0, 1.0) * w;
+    let y = ((pos.y - frame.top()) / frame.height().max(1.0)).clamp(0.0, 1.0) * h;
+    [x, y]
+}
+
+fn to_screen(pt: [f32; 2], frame: Rect, w: f32, h: f32) -> egui::Pos2 {
+    egui::pos2(
+        frame.left() + pt[0] / w.max(1.0) * frame.width(),
+        frame.top() + pt[1] / h.max(1.0) * frame.height(),
+    )
+}
+
+fn nice_step(raw: f64) -> f64 {
+    let raw = raw.max(1e-3);
+    let mag = 10f64.powf(raw.log10().floor());
+    let n = raw / mag;
+    let m = if n <= 1.0 {
+        1.0
+    } else if n <= 2.0 {
+        2.0
+    } else if n <= 5.0 {
+        5.0
+    } else {
+        10.0
+    };
+    (m * mag).max(1e-3)
+}
+
+fn tc(t: f64) -> String {
+    let m = (t.max(0.0) / 60.0).floor() as i64;
+    let s = t.max(0.0) - m as f64 * 60.0;
+    format!("{m:02}:{s:05.2}")
+}
+
+fn push_preset(layer: &mut Layer, preset: EffectPreset) {
+    let mut effect = preset.effect();
+    if let Effect::TornEdges { settings } = &mut effect {
+        if let Some((ink, paper)) = layer.effects.iter().find_map(|e| match e {
+            Effect::Halftone { settings } => Some((settings.ink, settings.paper)),
+            _ => None,
+        }) {
+            settings.ink = ink;
+            settings.paper = paper;
+        }
+    }
+    layer.effects.push(effect);
+}
+
+fn blend_label(b: Blend) -> &'static str {
+    match b {
+        Blend::Normal => "normal",
+        Blend::Add => "somar",
+        Blend::Screen => "tela",
+        Blend::Multiply => "multiplicar",
+        Blend::Overlay => "sobrepor",
+    }
+}
+
+fn effect_controls(ui: &mut egui::Ui, e: &mut Effect, salt: usize, p: Palette) -> bool {
+    let mut changed = false;
+    match e {
+        Effect::Blur { radius } => {
+            if ui
+                .add(egui::DragValue::new(radius).range(0.0..=80.0).suffix(" px"))
+                .changed()
+            {
+                changed = true;
+            }
+        }
+        Effect::Glow {
+            radius, intensity, ..
+        } => {
+            if ui
+                .add(egui::DragValue::new(radius).range(0.0..=80.0).suffix(" px"))
+                .changed()
+            {
+                changed = true;
+            }
+            if ui
+                .add(egui::DragValue::new(intensity).range(0.0..=3.0).speed(0.02))
+                .changed()
+            {
+                changed = true;
+            }
+        }
+        Effect::Shadow { radius, dx, dy, .. } => {
+            if ui
+                .add(egui::DragValue::new(radius).range(0.0..=80.0).suffix(" px"))
+                .changed()
+            {
+                changed = true;
+            }
+            if ui
+                .add(egui::DragValue::new(dx).range(-200.0..=200.0).prefix("x "))
+                .changed()
+            {
+                changed = true;
+            }
+            if ui
+                .add(egui::DragValue::new(dy).range(-200.0..=200.0).prefix("y "))
+                .changed()
+            {
+                changed = true;
+            }
+        }
+        Effect::RimLight { settings } => {
+            ui.label(
+                RichText::new(format!(
+                    "{:.0}° / {:.0}°",
+                    settings.angle, settings.elevation
+                ))
+                .size(9.5)
+                .color(p.faint),
+            );
+            if ui
+                .add(
+                    egui::DragValue::new(&mut settings.angle)
+                        .range(0.0..=360.0)
+                        .suffix("°"),
+                )
+                .changed()
+            {
+                changed = true;
+            }
+            if ui
+                .add(
+                    egui::DragValue::new(&mut settings.elevation)
+                        .range(-90.0..=90.0)
+                        .suffix("°"),
+                )
+                .changed()
+            {
+                changed = true;
+            }
+            if ui
+                .add(
+                    egui::DragValue::new(&mut settings.rim_width)
+                        .range(1.0..=80.0)
+                        .prefix("w ")
+                        .suffix(" px"),
+                )
+                .changed()
+            {
+                changed = true;
+            }
+            if ui
+                .add(
+                    egui::DragValue::new(&mut settings.intensity)
+                        .range(0.0..=3.0)
+                        .speed(0.02),
+                )
+                .changed()
+            {
+                changed = true;
+            }
+            let mut c = settings.rim_color;
+            if color_edit(ui, &mut c) {
+                settings.rim_color = c;
+                changed = true;
+            }
+            if ui
+                .checkbox(&mut settings.flip_green, "normal DirectX")
+                .on_hover_text("verde para baixo, como nos normal maps DirectX")
+                .changed()
+            {
+                changed = true;
+            }
+            if ui.checkbox(&mut settings.flip, "inverter lado").changed() {
+                changed = true;
+            }
+            if ui.checkbox(&mut settings.shadow, "sombra").changed() {
+                changed = true;
+            }
+        }
+        Effect::Halftone { settings } => {
+            if ui
+                .add(
+                    egui::DragValue::new(&mut settings.size)
+                        .range(1.0..=80.0)
+                        .prefix("tam "),
+                )
+                .changed()
+            {
+                changed = true;
+            }
+            if ui
+                .add(
+                    egui::DragValue::new(&mut settings.contrast)
+                        .range(0.0..=100.0)
+                        .prefix("cont "),
+                )
+                .changed()
+            {
+                changed = true;
+            }
+        }
+        Effect::TornEdges { .. } => {}
+    }
+    // the two print filters carry their ink and paper below the numbers, so
+    // the row above stays readable
+    match e {
+        Effect::Halftone { settings } => {
+            ui.horizontal_wrapped(|ui| {
+                egui::ComboBox::from_id_salt(("cinema-pattern", salt))
+                    .width(78.0)
+                    .selected_text(settings.pattern.label())
+                    .show_ui(ui, |ui| {
+                        for pattern in techne_core::halftone::Pattern::ALL {
+                            if ui
+                                .selectable_label(settings.pattern == pattern, pattern.label())
+                                .clicked()
+                            {
+                                settings.pattern = pattern;
+                                changed = true;
+                            }
+                        }
+                    });
+                let mut ink = settings.ink;
+                if color_edit(ui, &mut ink) {
+                    settings.ink = ink;
+                    changed = true;
+                }
+                let mut paper = settings.paper;
+                if color_edit(ui, &mut paper) {
+                    settings.paper = paper;
+                    changed = true;
+                }
+                ui.label(RichText::new("tinta / papel").size(9.5).color(p.faint));
+            });
+        }
+        Effect::TornEdges { settings } => {
+            ui.horizontal(|ui| {
+                if ui
+                    .add(
+                        egui::DragValue::new(&mut settings.balance)
+                            .range(0.0..=100.0)
+                            .prefix("bal ")
+                            .speed(0.5),
+                    )
+                    .changed()
+                {
+                    changed = true;
+                }
+                if ui
+                    .add(
+                        egui::DragValue::new(&mut settings.smoothness)
+                            .range(0.0..=50.0)
+                            .prefix("suav ")
+                            .speed(0.3),
+                    )
+                    .changed()
+                {
+                    changed = true;
+                }
+                if ui
+                    .add(
+                        egui::DragValue::new(&mut settings.contrast)
+                            .range(0.0..=50.0)
+                            .prefix("cont ")
+                            .speed(0.3),
+                    )
+                    .changed()
+                {
+                    changed = true;
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("cores").size(10.0).color(p.faint));
+                let mut ink = settings.ink;
+                if color_edit(ui, &mut ink) {
+                    settings.ink = ink;
+                    changed = true;
+                }
+                let mut paper = settings.paper;
+                if color_edit(ui, &mut paper) {
+                    settings.paper = paper;
+                    changed = true;
+                }
+                ui.label(RichText::new("tinta / papel").size(9.5).color(p.faint));
+            });
+        }
+        _ => {}
+    }
+    changed
+}
+
+impl Cinema {
+    fn top_bar(&mut self, ui: &mut egui::Ui, p: Palette) -> TopAction {
+        let mut act = TopAction::default();
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            crate::studios::chrome::menu(ui, "arquivo", p, |ui| {
+                if crate::kit::menu_item(ui, crate::icons::PLUS, "nova composição", p) {
+                    act.new_comp = true;
+                }
+                crate::kit::menu_sep(ui, p);
+                if crate::kit::menu_item(
+                    ui,
+                    crate::icons::UPLOAD,
+                    "importar .ecproj (EffectCraft)",
+                    p,
+                ) {
+                    act.import_ecproj = true;
+                }
+                if crate::kit::menu_item(
+                    ui,
+                    crate::icons::EXTERNAL_LINK,
+                    "exportar .ecproj (EffectCraft)",
+                    p,
+                ) {
+                    act.export_ecproj = true;
+                }
+                crate::kit::menu_sep(ui, p);
+                if crate::kit::menu_item(ui, crate::icons::FOLDER_OPEN, "abrir .tcinema", p) {
+                    act.open_native = true;
+                }
+                if crate::kit::menu_item(ui, crate::icons::SAVE, "salvar .tcinema", p) {
+                    act.save_native = true;
+                }
+                if self.rel.is_some()
+                    && crate::kit::menu_item(ui, crate::icons::SAVE, "salvar composição", p)
+                {
+                    act.save = true;
+                }
+                if !self.project_rows.is_empty() {
+                    crate::kit::menu_sep(ui, p);
+                    for row in &self.project_rows {
+                        if ui
+                            .selectable_label(
+                                self.rel.as_deref() == Some(row.rel.as_str()),
+                                &row.name,
+                            )
+                            .clicked()
+                        {
+                            act.open_project = Some(row.rel.clone());
+                        }
+                    }
+                }
+            });
+            crate::studios::chrome::menu(ui, "camada", p, |ui| {
+                if crate::kit::menu_item(ui, crate::icons::TYPE, "texto", p) {
+                    act.add = Some(LayerKind::Text {
+                        text: TextSpec::default(),
+                    });
+                }
+                if crate::kit::menu_item(ui, crate::icons::SQUARE, "sólido", p) {
+                    act.add = Some(LayerKind::Solid {
+                        color: [0.1, 0.1, 0.12],
+                    });
+                }
+                if crate::kit::menu_item(ui, crate::icons::PENTAGON, "forma", p) {
+                    act.add = Some(LayerKind::Shape {
+                        shape: ShapeSpec::default(),
+                    });
+                }
+                if crate::kit::menu_item(ui, crate::icons::IMAGE, "imagem…", p) {
+                    if let Some(f) = rfd::FileDialog::new()
+                        .add_filter("imagens", &["png", "jpg", "jpeg", "webp", "gif"])
+                        .pick_file()
+                    {
+                        act.add = Some(LayerKind::Image {
+                            path: f.to_string_lossy().into_owned(),
+                        });
+                    }
+                }
+                if crate::kit::menu_item(ui, crate::icons::FILM, "vídeo…", p) {
+                    if let Some(f) = rfd::FileDialog::new()
+                        .add_filter("vídeos", &["mp4", "mov", "mkv", "webm", "m4v"])
+                        .pick_file()
+                    {
+                        act.add = Some(LayerKind::Video {
+                            path: f.to_string_lossy().into_owned(),
+                        });
+                    }
+                }
+                crate::kit::menu_sep(ui, p);
+                if crate::kit::menu_item(ui, crate::icons::COPY, "duplicar camada", p) {
+                    act.duplicate = true;
+                }
+                if crate::kit::menu_item(ui, crate::icons::TRASH_2, "apagar camada", p) {
+                    act.delete = true;
+                }
+            });
+            crate::studios::chrome::menu(ui, "efeito", p, |ui| {
+                for preset in EffectPreset::ALL {
+                    if crate::kit::menu_item(ui, preset.icon(), preset.label(), p) {
+                        act.effect = Some(preset.effect());
+                    }
+                }
+            });
+            crate::studios::chrome::menu(ui, "motion", p, |ui| {
+                if crate::kit::menu_item(ui, crate::icons::SPLINE, "curva e resposta (EaseIt)", p) {
+                    act.motion_tab = Some(Tab::Curve);
+                }
+                if crate::kit::menu_item(
+                    ui,
+                    crate::icons::ALIGN_CENTER,
+                    "alinhar e distribuir (AlignIt)",
+                    p,
+                ) {
+                    act.motion_tab = Some(Tab::Align);
+                }
+                if crate::kit::menu_item(ui, crate::icons::SPARKLES, "presets rápidos (QuickIt)", p)
+                {
+                    act.motion_tab = Some(Tab::Quick);
+                }
+                if crate::kit::menu_item(ui, crate::icons::MAGNET, "batidas (BeatIt)", p) {
+                    act.motion_tab = Some(Tab::Quick);
+                }
+                crate::kit::menu_sep(ui, p);
+                if crate::kit::menu_item(
+                    ui,
+                    crate::icons::ALIGN_CENTER,
+                    "centralizar na composição",
+                    p,
+                ) {
+                    act.align = Some(AlignEdge::Center);
+                }
+                if crate::kit::menu_item(ui, crate::icons::LAYOUT_TEMPLATE, "mesmo tamanho", p) {
+                    act.match_size = true;
+                }
+                if crate::kit::menu_item(
+                    ui,
+                    crate::icons::FLIP_HORIZONTAL_2,
+                    "espelhar na horizontal",
+                    p,
+                ) {
+                    act.flip_h = true;
+                }
+            });
+            crate::studios::chrome::menu(ui, "ver", p, |ui| {
+                if crate::kit::menu_check(ui, self.safe, "área segura", p) {
+                    self.safe = !self.safe;
+                }
+                if crate::kit::menu_check(ui, self.ruler, "régua", p) {
+                    self.ruler = !self.ruler;
+                }
+                crate::kit::menu_sep(ui, p);
+                if crate::kit::menu_item(ui, crate::icons::MAXIMIZE, "ajustar à janela", p) {
+                    act.zoom = Some(1.0);
+                }
+                if crate::kit::menu_item(ui, crate::icons::ZOOM_IN, "50%", p) {
+                    act.zoom = Some(0.5);
+                }
+                if crate::kit::menu_item(ui, crate::icons::ZOOM_IN, "100%", p) {
+                    act.zoom = Some(1.0);
+                }
+            });
+            ui.add_space(4.0);
+            ui.separator();
+            ui.add_space(2.0);
+            for w in Workspace::ALL {
+                if text_tab(ui, w.label(), self.workspace == w, p).clicked() {
+                    self.set_workspace(w);
+                }
+            }
+            ui.add_space(4.0);
+            ui.separator();
+            ui.add_space(2.0);
+            for tool in Tool::ALL {
+                if crate::kit::icon_button_sized(
+                    ui,
+                    tool.icon(),
+                    tool.label(),
+                    self.tool == tool,
+                    p,
+                    24.0,
+                    13.0,
+                )
+                .clicked()
+                {
+                    self.tool = tool;
+                }
+            }
+            if crate::kit::icon_button_sized(
+                ui,
+                crate::icons::MAGNET,
+                "ímã de snap",
+                self.snap,
+                p,
+                24.0,
+                13.0,
+            )
+            .clicked()
+            {
+                self.snap = !self.snap;
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let label = if self.export.is_some() {
+                    "exportando…"
+                } else {
+                    "exportar MP4"
+                };
+                if crate::kit::primary_icon(ui, crate::icons::DOWNLOAD, label, p).clicked()
+                    && self.export.is_none()
+                {
+                    act.export = true;
+                }
+                if crate::kit::icon_button_sized(
+                    ui,
+                    crate::icons::DOWNLOAD,
+                    "baixar vídeo da internet",
+                    false,
+                    p,
+                    24.0,
+                    13.0,
+                )
+                .clicked()
+                {
+                    self.downloads.open_video();
+                }
+                if self.rel.is_some() {
+                    ui.label(
+                        RichText::new(format!(
+                            "{}×{} · {:.0} fps",
+                            self.comp.width, self.comp.height, self.comp.fps
+                        ))
+                        .size(9.5)
+                        .color(p.faint),
+                    );
+                }
+            });
+        });
+        act
+    }
+
+    fn project_panel(&mut self, ui: &mut egui::Ui, p: Palette) -> Option<String> {
+        let mut open = None;
+        let mut new_comp = false;
+        ui.horizontal(|ui| {
+            crate::studios::chrome::panel_head(ui, Some(crate::icons::FILM), "projeto", p);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if crate::kit::icon_button_sized(
+                    ui,
+                    crate::icons::PLUS,
+                    "nova composição",
+                    false,
+                    p,
+                    20.0,
+                    12.0,
+                )
+                .clicked()
+                {
+                    new_comp = true;
+                }
+            });
+        });
+        crate::kit::search_field(ui, &mut self.project_search, "buscar composição", p);
+        ui.add_space(3.0);
+
+        // the columns of the bin: name, type, size, duration
+        let (head, _) =
+            ui.allocate_exact_size(egui::vec2(ui.available_width(), 15.0), Sense::hover());
+        let mono = FontId::monospace(8.5);
+        ui.painter().text(
+            egui::pos2(head.left() + 6.0, head.center().y),
+            egui::Align2::LEFT_CENTER,
+            "nome",
+            mono.clone(),
+            p.faint,
+        );
+        ui.painter().text(
+            egui::pos2(head.right() - 120.0, head.center().y),
+            egui::Align2::LEFT_CENTER,
+            "tipo",
+            mono.clone(),
+            p.faint,
+        );
+        ui.painter().text(
+            egui::pos2(head.right() - 70.0, head.center().y),
+            egui::Align2::LEFT_CENTER,
+            "tamanho",
+            mono.clone(),
+            p.faint,
+        );
+        ui.painter().text(
+            egui::pos2(head.right() - 8.0, head.center().y),
+            egui::Align2::RIGHT_CENTER,
+            "dur",
+            mono,
+            p.faint,
+        );
+
+        let q = self.project_search.trim().to_lowercase();
+        let mut shown = 0;
+        egui::ScrollArea::vertical()
+            .id_salt("cinema-project")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                for row in &self.project_rows {
+                    if !q.is_empty()
+                        && !row.name.to_lowercase().contains(&q)
+                        && !row.rel.to_lowercase().contains(&q)
+                    {
+                        continue;
+                    }
+                    shown += 1;
+                    let selected = self.rel.as_deref() == Some(row.rel.as_str());
+                    let (rect, r) = ui.allocate_exact_size(
+                        egui::vec2(ui.available_width(), 30.0),
+                        Sense::click(),
+                    );
+                    if !ui.is_rect_visible(rect) {
+                        continue;
+                    }
+                    if selected {
+                        ui.painter().rect_filled(rect, 4.0, p.accent_soft);
+                        ui.painter().rect_filled(
+                            Rect::from_min_size(rect.min, egui::vec2(2.0, rect.height())),
+                            1.0,
+                            p.accent_strong,
+                        );
+                    } else if r.hovered() {
+                        ui.painter().rect_filled(rect, 4.0, p.bg_hover);
+                    }
+                    let name_w = (rect.width() - 128.0).max(24.0);
+                    let mut job = egui::text::LayoutJob::single_section(
+                        row.name.clone(),
+                        egui::TextFormat {
+                            font_id: FontId::proportional(11.0),
+                            color: if selected { p.text } else { p.muted },
+                            ..Default::default()
+                        },
+                    );
+                    job.wrap = egui::text::TextWrapping::truncate_at_width(name_w);
+                    let g = ui.fonts_mut(|f| f.layout_job(job));
+                    let cy = rect.center().y;
+                    ui.painter().galley(
+                        egui::pos2(rect.left() + 8.0, cy - g.size().y / 2.0),
+                        g,
+                        p.text,
+                    );
+                    let mono = FontId::monospace(8.5);
+                    ui.painter().text(
+                        egui::pos2(rect.right() - 120.0, cy),
+                        egui::Align2::LEFT_CENTER,
+                        row.kind,
+                        mono.clone(),
+                        p.faint,
+                    );
+                    let size = if row.width > 0 {
+                        format!("{}×{}", row.width, row.height)
+                    } else {
+                        "-".into()
+                    };
+                    ui.painter().text(
+                        egui::pos2(rect.right() - 70.0, cy),
+                        egui::Align2::LEFT_CENTER,
+                        size,
+                        mono.clone(),
+                        p.faint,
+                    );
+                    ui.painter().text(
+                        egui::pos2(rect.right() - 8.0, cy),
+                        egui::Align2::RIGHT_CENTER,
+                        format!("{:.1}s", row.duration),
+                        mono,
+                        p.faint,
+                    );
+                    if r.clicked() {
+                        open = Some(row.rel.clone());
+                    }
+                }
+            });
+        if shown == 0 {
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(if q.is_empty() {
+                    "nenhuma composição ainda."
+                } else {
+                    "nada com esse nome."
+                })
+                .size(10.5)
+                .color(p.faint),
+            );
+            ui.label(
+                RichText::new("crie uma nova ou importe um .ecproj.")
+                    .size(9.5)
+                    .color(p.faint),
+            );
+        }
+        if new_comp {
+            self.new_comp();
+        }
+        open
+    }
+
+    fn viewer_panel(&mut self, ui: &mut egui::Ui, root: &Path, p: Palette) {
+        if self.rel.is_none() {
+            self.empty_state(ui, root, p);
+            return;
+        }
+        egui::Panel::bottom(ui.id().with("cinema-transport"))
+            .exact_size(34.0)
+            .show_separator_line(false)
+            .frame(bar_frame(p))
+            .show_inside(ui, |ui| self.transport(ui, p));
+        egui::Panel::top(ui.id().with("cinema-viewer-bar"))
+            .exact_size(28.0)
+            .show_separator_line(false)
+            .frame(bar_frame(p))
+            .show_inside(ui, |ui| self.viewer_bar(ui, p));
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(mix(p.bg_secondary, p.text, 0.025)))
+            .show_inside(ui, |ui| self.picture(ui, root, p));
+    }
+
+    fn transport(&mut self, ui: &mut egui::Ui, p: Palette) {
+        let total = self.comp.duration.max(0.1);
+        let fps = self.comp.fps.max(1.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            if crate::kit::icon_button_sized(
+                ui,
+                crate::icons::SKIP_BACK,
+                "início",
+                false,
+                p,
+                24.0,
+                13.0,
+            )
+            .clicked()
+            {
+                self.time = 0.0;
+                self.playing = false;
+            }
+            if crate::kit::icon_button_sized(
+                ui,
+                crate::icons::CHEVRON_LEFT,
+                "frame anterior",
+                false,
+                p,
+                24.0,
+                13.0,
+            )
+            .clicked()
+            {
+                self.step_frames(-1);
+            }
+            if crate::kit::icon_button_sized(
+                ui,
+                if self.playing {
+                    crate::icons::PAUSE
+                } else {
+                    crate::icons::PLAY
+                },
+                "tocar",
+                self.playing,
+                p,
+                24.0,
+                13.0,
+            )
+            .clicked()
+            {
+                self.playing = !self.playing;
+                self.tick = Instant::now();
+            }
+            if crate::kit::icon_button_sized(
+                ui,
+                crate::icons::CHEVRON_RIGHT,
+                "frame seguinte",
+                false,
+                p,
+                24.0,
+                13.0,
+            )
+            .clicked()
+            {
+                self.step_frames(1);
+            }
+            if crate::kit::icon_button_sized(
+                ui,
+                crate::icons::SKIP_FORWARD,
+                "fim",
+                false,
+                p,
+                24.0,
+                13.0,
+            )
+            .clicked()
+            {
+                self.time = total;
+                self.playing = false;
+            }
+            let w = (ui.available_width() - 236.0).max(80.0);
+            let mut t = self.time;
+            if ui
+                .add_sized(
+                    egui::vec2(w, 18.0),
+                    egui::Slider::new(&mut t, 0.0..=total).show_value(false),
+                )
+                .changed()
+            {
+                self.time = t;
+                self.playing = false;
+            }
+            ui.label(
+                RichText::new(format!("{} / {}", tc(self.time), tc(total)))
+                    .monospace()
+                    .size(10.0)
+                    .color(p.muted),
+            );
+            ui.label(
+                RichText::new(format!(
+                    "f {} / {}",
+                    (self.time * fps).round() as i64,
+                    (total * fps).round() as i64
+                ))
+                .monospace()
+                .size(9.0)
+                .color(p.faint),
+            );
+        });
+    }
+
+    fn viewer_bar(&mut self, ui: &mut egui::Ui, p: Palette) {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 3.0;
+            if crate::kit::icon_button_sized(
+                ui,
+                crate::icons::MINUS,
+                "diminuir",
+                false,
+                p,
+                20.0,
+                11.0,
+            )
+            .clicked()
+            {
+                self.zoom = (self.zoom / 1.25).clamp(0.1, 8.0);
+            }
+            ui.label(
+                RichText::new(format!("{:.0}%", self.zoom * 100.0))
+                    .monospace()
+                    .size(9.5)
+                    .color(p.muted),
+            )
+            .on_hover_text("zoom relativo ao ajuste");
+            if crate::kit::icon_button_sized(
+                ui,
+                crate::icons::PLUS,
+                "aumentar",
+                false,
+                p,
+                20.0,
+                11.0,
+            )
+            .clicked()
+            {
+                self.zoom = (self.zoom * 1.25).clamp(0.1, 8.0);
+            }
+            if crate::kit::quiet(ui, Some(crate::icons::MAXIMIZE), "ajustar", p).clicked() {
+                self.zoom = 1.0;
+                self.pan = Vec2::ZERO;
+            }
+            if crate::kit::chip(ui, Some(crate::icons::FRAME), "seguro", self.safe, p).clicked() {
+                self.safe = !self.safe;
+            }
+            if crate::kit::chip(ui, Some(crate::icons::RULER), "régua", self.ruler, p).clicked() {
+                self.ruler = !self.ruler;
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(
+                    RichText::new(format!("{}×{}", self.comp.width, self.comp.height))
+                        .monospace()
+                        .size(9.0)
+                        .color(p.faint),
+                );
+                ui.label(
+                    RichText::new(format!("{} camadas", self.comp.layers.len()))
+                        .size(9.0)
+                        .color(p.faint),
+                );
+            });
+        });
+    }
+
+    fn picture(&mut self, ui: &mut egui::Ui, root: &Path, p: Palette) {
+        let stage = ui.available_rect_before_wrap();
+        ui.painter()
+            .rect_filled(stage, 0.0, mix(p.bg_secondary, p.text, 0.035));
+        let pad = if self.ruler { 18.0 } else { 8.0 };
+        let ratio = self.comp.width as f32 / self.comp.height.max(1) as f32;
+        let max_w = (stage.width() - pad * 2.0).max(10.0);
+        let max_h = (stage.height() - pad * 2.0).max(10.0);
+        let fit = (max_w / self.comp.width.max(1) as f32)
+            .min(max_h / self.comp.height.max(1) as f32)
+            .max(0.001);
+        let z = self.zoom.clamp(0.1, 8.0);
+        let size = egui::vec2(
+            self.comp.width as f32 * fit * z,
+            self.comp.height as f32 * fit * z,
+        );
+        let center = stage.center() + self.pan;
+        let frame = Rect::from_center_size(center, size);
+        let painter = ui.painter().with_clip_rect(stage);
+
+        let visible = frame.intersect(stage);
+        if visible.width() > 0.0 && visible.height() > 0.0 {
+            checker(&painter, visible, p);
+        }
+        if let Some((_, _, tex)) = &self.preview {
+            draw_texture(&painter, frame, tex);
+        } else {
+            painter.text(
+                frame.center(),
+                egui::Align2::CENTER_CENTER,
+                "sem quadro",
+                FontId::proportional(12.0),
+                p.faint,
+            );
+        }
+        painter.rect_stroke(
+            frame,
+            1.0,
+            Stroke::new(1.0_f32, p.border_strong),
+            egui::StrokeKind::Inside,
+        );
+
+        let resp = ui.interact(stage, ui.id().with("cinema-stage"), Sense::click_and_drag());
+        let comp_w = self.comp.width as f32;
+        let comp_h = self.comp.height as f32;
+        let pointer = resp.interact_pointer_pos();
+
+        // pan with the hand, or with the middle button under any tool
+        let middle = ui.input(|i| i.pointer.middle_down());
+        if resp.dragged() && (self.tool == Tool::Hand || middle) {
+            self.pan += resp.drag_delta();
+        }
+        // the wheel zooms the viewer
+        if resp.hovered() {
+            let scroll = ui.input(|i| i.smooth_scroll_delta.y);
+            if scroll.abs() > 0.1 {
+                self.zoom = (self.zoom * (1.0 + scroll * 0.0015)).clamp(0.1, 8.0);
+            }
+        }
+
+        // selection: the topmost layer under the click
+        if resp.clicked() && self.tool == Tool::Select {
+            if let Some(pos) = pointer {
+                if frame.contains(pos) {
+                    let pt = to_comp(pos, frame, comp_w, comp_h);
+                    let mut hit = None;
+                    for i in (0..self.comp.layers.len()).rev() {
+                        let l = &self.comp.layers[i];
+                        if !l.enabled || !l.active(self.time, self.comp.duration) {
+                            continue;
+                        }
+                        let b = self.comp.layer_bounds(l, self.time, root);
+                        if pt[0] >= b.left()
+                            && pt[0] <= b.right()
+                            && pt[1] >= b.top()
+                            && pt[1] <= b.bottom()
+                        {
+                            hit = Some(i);
+                            break;
+                        }
+                    }
+                    if let Some(i) = hit {
+                        self.selected = Some(i);
+                        self.multi = self
+                            .comp
+                            .layers
+                            .get(i)
+                            .map(|l| vec![l.id])
+                            .unwrap_or_default();
+                        self.keysel = None;
+                    }
+                }
+            }
+        }
+
+        // the drawing tools
+        let mut draw_now = false;
+        match self.tool {
+            Tool::Text => {
+                if resp.clicked() {
+                    if let Some(pos) = pointer.filter(|p| frame.contains(*p)) {
+                        self.add_text_at(to_comp(pos, frame, comp_w, comp_h));
+                        self.tool = Tool::Select;
+                        draw_now = true;
+                    }
+                }
+            }
+            // the engine has no bezier path yet: the pen drops a polygon
+            Tool::Pen => {
+                if resp.clicked() {
+                    if let Some(pos) = pointer.filter(|p| frame.contains(*p)) {
+                        self.add_shape_at(
+                            ShapeKind::Polygon {
+                                sides: 6,
+                                radius: (comp_w.min(comp_h) * 0.08).max(24.0),
+                            },
+                            to_comp(pos, frame, comp_w, comp_h),
+                        );
+                        draw_now = true;
+                    }
+                }
+            }
+            Tool::Rect | Tool::Ellipse => {
+                if resp.drag_started_by(egui::PointerButton::Primary) {
+                    if let Some(pos) = pointer.filter(|p| frame.contains(*p)) {
+                        self.draw_start = Some(to_comp(pos, frame, comp_w, comp_h));
+                    }
+                }
+                if resp.drag_stopped_by(egui::PointerButton::Primary) {
+                    if let (Some(a), Some(pos)) = (self.draw_start.take(), pointer) {
+                        let b = to_comp(pos, frame, comp_w, comp_h);
+                        let w = (b[0] - a[0]).abs().max(8.0);
+                        let h = (b[1] - a[1]).abs().max(8.0);
+                        let center = [(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0];
+                        let kind = if self.tool == Tool::Rect {
+                            ShapeKind::Rect { w, h, round: 0.0 }
+                        } else {
+                            ShapeKind::Ellipse { w, h }
+                        };
+                        self.add_shape_at(kind, center);
+                        draw_now = true;
+                    }
+                }
+            }
+            Tool::Zoom => {
+                if resp.clicked() {
+                    let out = ui.input(|i| i.modifiers.alt);
+                    self.zoom = (self.zoom * if out { 1.0 / 1.5 } else { 1.5 }).clamp(0.1, 8.0);
+                }
+            }
+            Tool::Select | Tool::Hand => {}
+        }
+
+        // the ruler and the safe area
+        if self.ruler {
+            let step = nice_step(self.comp.width as f64 / 10.0) as f32;
+            let mut x = 0.0;
+            while x <= comp_w + 0.5 {
+                let sx = frame.left() + x / comp_w * frame.width();
+                let long = (x / step).round() as i64 % 5 == 0;
+                painter.line_segment(
+                    [
+                        egui::pos2(sx, frame.top() - if long { 6.0 } else { 3.0 }),
+                        egui::pos2(sx, frame.top()),
+                    ],
+                    Stroke::new(0.7_f32, p.faint),
+                );
+                x += step;
+            }
+            let mut y = 0.0;
+            while y <= comp_h + 0.5 {
+                let sy = frame.top() + y / comp_h * frame.height();
+                let long = ((y / step).round() as i64) % 5 == 0;
+                painter.line_segment(
+                    [
+                        egui::pos2(frame.left() - if long { 6.0 } else { 3.0 }, sy),
+                        egui::pos2(frame.left(), sy),
+                    ],
+                    Stroke::new(0.7_f32, p.faint),
+                );
+                y += step;
+            }
+            painter.text(
+                egui::pos2(frame.left() + 2.0, frame.top() - 15.0),
+                egui::Align2::LEFT_TOP,
+                "0",
+                FontId::monospace(8.0),
+                p.faint,
+            );
+            painter.text(
+                egui::pos2(frame.right() - 2.0, frame.top() - 15.0),
+                egui::Align2::RIGHT_TOP,
+                format!("{}", self.comp.width),
+                FontId::monospace(8.0),
+                p.faint,
+            );
+        }
+        if self.safe {
+            let action = Rect::from_center_size(frame.center(), frame.size() * 0.9);
+            let title = Rect::from_center_size(frame.center(), frame.size() * 0.8);
+            painter.rect_stroke(
+                action,
+                0.0,
+                Stroke::new(0.8_f32, p.accent_soft),
+                egui::StrokeKind::Inside,
+            );
+            painter.rect_stroke(
+                title,
+                0.0,
+                Stroke::new(0.7_f32, p.faint),
+                egui::StrokeKind::Inside,
+            );
+        }
+
+        // the selected layer's box, with four handles
+        if let Some(i) = self.selected {
+            if let Some(l) = self.comp.layers.get(i) {
+                if l.enabled {
+                    let b = self.comp.layer_bounds(l, self.time, root);
+                    let min = to_screen([b.left(), b.top()], frame, comp_w, comp_h);
+                    let max = to_screen([b.right(), b.bottom()], frame, comp_w, comp_h);
+                    let br = Rect::from_min_max(min, max);
+                    if br.width() > 1.0 && br.height() > 1.0 {
+                        painter.rect_stroke(
+                            br,
+                            0.0,
+                            Stroke::new(1.0_f32, p.accent_soft),
+                            egui::StrokeKind::Inside,
+                        );
+                        for pt in [
+                            br.left_top(),
+                            br.right_top(),
+                            br.left_bottom(),
+                            br.right_bottom(),
+                        ] {
+                            painter.rect_filled(
+                                Rect::from_center_size(pt, egui::vec2(4.0, 4.0)),
+                                0.5,
+                                p.accent_strong,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // the rubber band of a shape being drawn
+        if let (Some(a), Some(pos)) = (self.draw_start, pointer) {
+            let b = to_comp(pos, frame, comp_w, comp_h);
+            let r = Rect::from_two_pos(
+                to_screen(a, frame, comp_w, comp_h),
+                to_screen(b, frame, comp_w, comp_h),
+            );
+            painter.rect_stroke(
+                r,
+                0.0,
+                Stroke::new(1.0_f32, p.accent_strong),
+                egui::StrokeKind::Inside,
+            );
+        }
+
+        if draw_now {
+            self.playing = false;
+        }
+        if resp.hovered() {
+            let icon = match self.tool {
+                Tool::Hand => egui::CursorIcon::Grab,
+                Tool::Zoom => egui::CursorIcon::ZoomIn,
+                Tool::Text => egui::CursorIcon::Text,
+                Tool::Rect | Tool::Ellipse | Tool::Pen => egui::CursorIcon::Crosshair,
+                Tool::Select => egui::CursorIcon::Default,
+            };
+            ui.ctx().set_cursor_icon(icon);
+        }
+    }
+
+    fn empty_state(&mut self, ui: &mut egui::Ui, root: &Path, p: Palette) {
+        let mut create = false;
+        let mut footage = false;
+        ui.vertical_centered(|ui| {
+            ui.add_space((ui.available_height() * 0.14).max(16.0));
+            ui.label(crate::kit::icon(crate::icons::CLAPPERBOARD, 30.0).color(p.faint));
+            ui.add_space(8.0);
+            ui.label(
+                RichText::new("composição")
+                    .font(crate::kit::serif(26.0))
+                    .color(p.text),
+            );
+            ui.add_space(3.0);
+            ui.label(
+                RichText::new("uma pilha de camadas com tempo, chaves e efeitos.")
+                    .size(11.5)
+                    .color(p.muted),
+            );
+            ui.add_space(16.0);
+            egui::Frame::new()
+                .fill(p.bg_secondary)
+                .stroke(Stroke::new(1.0_f32, p.border))
+                .corner_radius(10)
+                .inner_margin(egui::Margin {
+                    left: 18,
+                    right: 18,
+                    top: 14,
+                    bottom: 14,
+                })
+                .show(ui, |ui| {
+                    ui.set_width(430.0);
+                    ui.horizontal(|ui| {
+                        ui.add_sized(
+                            [54.0, 18.0],
+                            egui::Label::new(RichText::new("nome").size(10.5).color(p.faint)),
+                        );
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.new_name)
+                                .hint_text("composição")
+                                .desired_width(300.0),
+                        );
+                    });
+                    ui.horizontal(|ui| {
+                        ui.add_sized(
+                            [54.0, 18.0],
+                            egui::Label::new(RichText::new("tamanho").size(10.5).color(p.faint)),
+                        );
+                        ui.add(
+                            egui::DragValue::new(&mut self.new_w)
+                                .range(16..=7680)
+                                .prefix("w "),
+                        );
+                        ui.label(RichText::new("×").size(10.0).color(p.faint));
+                        ui.add(
+                            egui::DragValue::new(&mut self.new_h)
+                                .range(16..=4320)
+                                .prefix("h "),
+                        );
+                    });
+                    ui.horizontal(|ui| {
+                        ui.add_sized(
+                            [54.0, 18.0],
+                            egui::Label::new(RichText::new("tempo").size(10.5).color(p.faint)),
+                        );
+                        ui.add(
+                            egui::DragValue::new(&mut self.new_fps)
+                                .range(1.0..=120.0)
+                                .suffix(" fps"),
+                        );
+                        ui.add(
+                            egui::DragValue::new(&mut self.new_dur)
+                                .range(0.2..=3600.0)
+                                .suffix(" s"),
+                        );
+                    });
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        if crate::kit::primary(ui, "nova composição", p).clicked() {
+                            create = true;
+                        }
+                        if crate::kit::button(
+                            ui,
+                            Some(crate::icons::FILM),
+                            "nova a partir de footage",
+                            p,
+                        )
+                        .clicked()
+                        {
+                            footage = true;
+                        }
+                    });
+                });
+            ui.add_space(12.0);
+            ui.label(
+                RichText::new("espaço toca · setas andam um frame · i/o marcam a camada · s salva")
+                    .size(9.5)
+                    .color(p.faint),
+            );
+        });
+        if create {
+            let name = self.new_name.clone();
+            self.create(
+                root,
+                &name,
+                self.new_w,
+                self.new_h,
+                self.new_fps,
+                self.new_dur,
+            );
+        } else if footage {
+            self.new_from_footage(root);
+        }
+    }
+
+    fn right_panel(&mut self, ui: &mut egui::Ui, root: &Path, p: Palette) -> bool {
+        let mut changed = false;
+        egui::Panel::top(ui.id().with("cinema-right-tabs"))
+            .exact_size(26.0)
+            .show_separator_line(false)
+            .frame(bar_frame(p))
+            .show_inside(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    for tab in RightTab::ALL {
+                        if text_tab(ui, tab.label(), self.right_tab == tab, p).clicked() {
+                            self.right_tab = tab;
+                        }
+                    }
+                });
+            });
+        egui::Panel::bottom(ui.id().with("cinema-effects"))
+            .resizable(true)
+            .default_size(250.0)
+            .min_size(120.0)
+            .show_separator_line(true)
+            .frame(panel_frame(p))
+            .show_inside(ui, |ui| {
+                changed |= self.effects_panel(ui, p);
+            });
+        egui::CentralPanel::default()
+            .frame(panel_frame(p))
+            .show_inside(ui, |ui| {
+                if self.right_tab == RightTab::Preview {
+                    self.preview_tab(ui, p);
+                } else {
+                    changed |= self.properties_tab(ui, root, p);
+                }
+            });
+        changed
+    }
+
+    fn preview_tab(&mut self, ui: &mut egui::Ui, p: Palette) {
+        if self.rel.is_none() {
+            ui.label(
+                RichText::new("nenhuma composição aberta")
+                    .size(11.5)
+                    .color(p.faint),
+            );
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new("crie uma no centro da tela ou abra uma no projeto.")
+                    .size(10.0)
+                    .color(p.faint),
+            );
+            return;
+        }
+        let avail = ui.available_width();
+        let h = 172.0_f32.min(ui.available_height() * 0.5).max(70.0);
+        let ratio = self.comp.width as f32 / self.comp.height.max(1) as f32;
+        let mut w = h * ratio;
+        if w > avail {
+            w = avail;
+        }
+        let h = w / ratio.max(0.001);
+        let (slot, _) = ui.allocate_exact_size(egui::vec2(avail, h), Sense::hover());
+        let frame = Rect::from_center_size(slot.center(), egui::vec2(w, h));
+        let painter = ui.painter().with_clip_rect(slot);
+        let visible = frame.intersect(slot);
+        if visible.width() > 0.0 && visible.height() > 0.0 {
+            checker(&painter, visible, p);
+        }
+        if let Some((_, _, tex)) = &self.preview {
+            draw_texture(&painter, frame, tex);
+        }
+        painter.rect_stroke(
+            frame,
+            1.0,
+            Stroke::new(1.0_f32, p.border_strong),
+            egui::StrokeKind::Inside,
+        );
+
+        ui.add_space(6.0);
+        crate::kit::section(ui, "composição", p);
+        let mut name = self.comp.name.clone();
+        let mut w = self.comp.width as i32;
+        let mut h = self.comp.height as i32;
+        let mut fps = self.comp.fps;
+        let mut dur = self.comp.duration;
+        let mut changed = false;
+        ui.horizontal(|ui| {
+            ui.add_sized(
+                [44.0, 18.0],
+                egui::Label::new(RichText::new("nome").size(10.0).color(p.faint)),
+            );
+            if ui
+                .add(egui::TextEdit::singleline(&mut name).desired_width(f32::INFINITY))
+                .changed()
+            {
+                changed = true;
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.add_sized(
+                [44.0, 18.0],
+                egui::Label::new(RichText::new("tamanho").size(10.0).color(p.faint)),
+            );
+            if ui
+                .add(egui::DragValue::new(&mut w).range(16..=7680).prefix("w "))
+                .changed()
+            {
+                changed = true;
+            }
+            ui.label(RichText::new("×").size(10.0).color(p.faint));
+            if ui
+                .add(egui::DragValue::new(&mut h).range(16..=4320).prefix("h "))
+                .changed()
+            {
+                changed = true;
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.add_sized(
+                [44.0, 18.0],
+                egui::Label::new(RichText::new("tempo").size(10.0).color(p.faint)),
+            );
+            if ui
+                .add(
+                    egui::DragValue::new(&mut fps)
+                        .range(1.0..=120.0)
+                        .suffix(" fps"),
+                )
+                .changed()
+            {
+                changed = true;
+            }
+            if ui
+                .add(
+                    egui::DragValue::new(&mut dur)
+                        .range(0.2..=3600.0)
+                        .suffix(" s"),
+                )
+                .changed()
+            {
+                changed = true;
+            }
+        });
+        if changed {
+            self.comp.name = name;
+            self.comp.width = w.clamp(16, 7680) as u32;
+            self.comp.height = h.clamp(16, 4320) as u32;
+            self.comp.fps = fps.clamp(1.0, 120.0);
+            self.comp.duration = dur.clamp(0.2, 3600.0);
+            self.cache.clear();
+            self.bump();
+        }
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(format!(
+                "{} camadas · {} marcas · {:.2} s",
+                self.comp.layers.len(),
+                self.comp.markers.len(),
+                self.comp.duration
+            ))
+            .size(9.5)
+            .color(p.faint),
+        );
+        ui.label(
+            RichText::new(format!(
+                "quadro {}",
+                (self.time * self.comp.fps).round() as i64
+            ))
+            .monospace()
+            .size(9.0)
+            .color(p.faint),
+        );
+    }
+
+    fn properties_tab(&mut self, ui: &mut egui::Ui, root: &Path, p: Palette) -> bool {
+        let mut changed = false;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 1.0;
+            for tab in Tab::ALL {
+                if text_tab(ui, tab.label(), self.tab == tab, p).clicked() {
+                    self.tab = tab;
+                }
+            }
+        });
+        ui.add_space(2.0);
+        let tab = self.tab;
+        egui::ScrollArea::vertical()
+            .id_salt("cinema-props")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                changed |= match tab {
+                    Tab::Layer => self.layer_props(ui, p),
+                    Tab::Curve => ease_panel(ui, self, p),
+                    Tab::Align => align_panel(ui, self, root, p),
+                    Tab::Quick => quick_panel(ui, self, p),
+                    Tab::Light => {
+                        let apply =
+                            self.light
+                                .ui(ui, p, root, crate::studios::light::Purpose::Motion);
+                        if apply {
+                            if let Some(i) = self.selected {
+                                let settings = self.light.settings.clone();
+                                if let Some(layer) = self.comp.layers.get_mut(i) {
+                                    if let Some(Effect::RimLight { settings: s }) = layer
+                                        .effects
+                                        .iter_mut()
+                                        .find(|e| matches!(e, Effect::RimLight { .. }))
+                                    {
+                                        *s = settings;
+                                    } else {
+                                        layer.effects.push(Effect::RimLight { settings });
+                                    }
+                                    self.light.status = "luz aplicada à camada".into();
+                                    self.bump();
+                                }
+                            } else {
+                                self.light.status = "escolha uma camada antes de aplicar".into();
+                            }
+                        }
+                        false
+                    }
+                };
+            });
+        changed
+    }
+
+    fn layer_props(&mut self, ui: &mut egui::Ui, p: Palette) -> bool {
+        let Some(i) = self.selected.filter(|i| *i < self.comp.layers.len()) else {
+            ui.label(
+                RichText::new("escolha uma camada na linha do tempo.")
+                    .size(11.5)
+                    .color(p.faint),
+            );
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new("as chaves aparecem no diamante ao lado de cada propriedade.")
+                    .size(9.5)
+                    .color(p.faint),
+            );
+            return false;
+        };
+        let mut layer = self.comp.layers[i].clone();
+        let local = self.time - layer.start;
+        let mut changed = false;
+        let mut duplicate = false;
+        let mut delete = false;
+
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("camada")
+                    .font(crate::kit::medium(12.0))
+                    .color(p.text),
+            );
+            if crate::kit::icon_button_sized(
+                ui,
+                if layer.enabled {
+                    crate::icons::EYE
+                } else {
+                    crate::icons::EYE_OFF
+                },
+                if layer.enabled { "visível" } else { "oculta" },
+                layer.enabled,
+                p,
+                20.0,
+                12.0,
+            )
+            .clicked()
+            {
+                layer.enabled = !layer.enabled;
+                changed = true;
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(
+                    RichText::new(format!("{} chaves", self.keys(i).len()))
+                        .size(9.0)
+                        .color(p.faint),
+                );
+            });
+        });
+        if ui
+            .add(egui::TextEdit::singleline(&mut layer.name).desired_width(f32::INFINITY))
+            .changed()
+        {
+            changed = true;
+        }
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("mescla").size(10.5).color(p.faint));
+            egui::ComboBox::from_id_salt("cinema-blend")
+                .width(120.0)
+                .selected_text(blend_label(layer.blend))
+                .show_ui(ui, |ui| {
+                    for b in [
+                        Blend::Normal,
+                        Blend::Add,
+                        Blend::Screen,
+                        Blend::Multiply,
+                        Blend::Overlay,
+                    ] {
+                        if ui
+                            .selectable_label(layer.blend == b, blend_label(b))
+                            .clicked()
+                        {
+                            layer.blend = b;
+                            changed = true;
+                        }
+                    }
+                });
+        });
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("entra").size(10.5).color(p.faint));
+            if ui
+                .add(
+                    egui::DragValue::new(&mut layer.start)
+                        .speed(0.02)
+                        .suffix(" s"),
+                )
+                .changed()
+            {
+                changed = true;
+            }
+            ui.label(RichText::new("dura").size(10.5).color(p.faint));
+            if ui
+                .add(
+                    egui::DragValue::new(&mut layer.out_point)
+                        .speed(0.02)
+                        .suffix(" s"),
+                )
+                .on_hover_text("0 = até o fim da composição")
+                .changed()
+            {
+                changed = true;
+            }
+        });
+        ui.add_space(4.0);
+        if prop_f32(ui, "opacidade", &mut layer.opacity, local, p, 0.5) {
+            changed = true;
+        }
+        if prop_vec2(ui, "posição", &mut layer.transform.position, local, p) {
+            changed = true;
+        }
+        if prop_vec2(ui, "escala", &mut layer.transform.scale, local, p) {
+            changed = true;
+        }
+        if prop_f32(ui, "rotação", &mut layer.transform.rotation, local, p, 0.2) {
+            changed = true;
+        }
+
+        ui.add_space(4.0);
+        match layer.kind.as_mut() {
+            Some(LayerKind::Text { text }) => {
+                crate::kit::section(ui, "texto", p);
+                if ui
+                    .add(
+                        egui::TextEdit::multiline(&mut text.text)
+                            .desired_rows(2)
+                            .desired_width(f32::INFINITY),
+                    )
+                    .changed()
+                {
+                    changed = true;
+                }
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("corpo").size(10.5).color(p.faint));
+                    if ui
+                        .add(
+                            egui::DragValue::new(&mut text.size)
+                                .range(4.0..=600.0)
+                                .suffix(" px"),
+                        )
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                    egui::ComboBox::from_id_salt("cinema-font")
+                        .width(86.0)
+                        .selected_text(format!("{:?}", text.font))
+                        .show_ui(ui, |ui| {
+                            for f in [
+                                FontFace::Regular,
+                                FontFace::Medium,
+                                FontFace::Bold,
+                                FontFace::Italic,
+                            ] {
+                                if ui
+                                    .selectable_label(text.font == f, format!("{f:?}"))
+                                    .clicked()
+                                {
+                                    text.font = f;
+                                    changed = true;
+                                }
+                            }
+                        });
+                });
+                if color_edit(ui, &mut text.fill) {
+                    changed = true;
+                }
+            }
+            Some(LayerKind::Solid { color }) => {
+                crate::kit::section(ui, "sólido", p);
+                let mut c = [color[0], color[1], color[2], 1.0];
+                if color_edit(ui, &mut c) {
+                    *color = [c[0], c[1], c[2]];
+                    changed = true;
+                }
+            }
+            Some(LayerKind::Shape { shape }) => {
+                crate::kit::section(ui, "forma", p);
+                let current = match shape.kind {
+                    ShapeKind::Rect { .. } => "retângulo",
+                    ShapeKind::Ellipse { .. } => "elipse",
+                    ShapeKind::Polygon { .. } => "polígono",
+                    ShapeKind::Star { .. } => "estrela",
+                };
+                egui::ComboBox::from_id_salt("cinema-shape")
+                    .width(150.0)
+                    .selected_text(current)
+                    .show_ui(ui, |ui| {
+                        if ui
+                            .selectable_label(current == "retângulo", "retângulo")
+                            .clicked()
+                        {
+                            shape.kind = ShapeKind::Rect {
+                                w: 400.0,
+                                h: 200.0,
+                                round: 0.0,
+                            };
+                            changed = true;
+                        }
+                        if ui.selectable_label(current == "elipse", "elipse").clicked() {
+                            shape.kind = ShapeKind::Ellipse { w: 300.0, h: 300.0 };
+                            changed = true;
+                        }
+                        if ui
+                            .selectable_label(current == "polígono", "polígono")
+                            .clicked()
+                        {
+                            shape.kind = ShapeKind::Polygon {
+                                sides: 6,
+                                radius: 180.0,
+                            };
+                            changed = true;
+                        }
+                        if ui
+                            .selectable_label(current == "estrela", "estrela")
+                            .clicked()
+                        {
+                            shape.kind = ShapeKind::Star {
+                                points: 5,
+                                outer: 200.0,
+                                inner: 90.0,
+                            };
+                            changed = true;
+                        }
+                    });
+                match &mut shape.kind {
+                    ShapeKind::Rect { w, h, .. } => {
+                        if ui
+                            .add(egui::DragValue::new(w).range(1.0..=8000.0).prefix("w "))
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                        if ui
+                            .add(egui::DragValue::new(h).range(1.0..=8000.0).prefix("h "))
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                    }
+                    ShapeKind::Ellipse { w, h } => {
+                        if ui
+                            .add(egui::DragValue::new(w).range(1.0..=8000.0).prefix("w "))
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                        if ui
+                            .add(egui::DragValue::new(h).range(1.0..=8000.0).prefix("h "))
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                    }
+                    ShapeKind::Polygon { sides, radius } => {
+                        if ui
+                            .add(egui::DragValue::new(sides).range(3..=64).prefix("lados "))
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                        if ui
+                            .add(
+                                egui::DragValue::new(radius)
+                                    .range(1.0..=4000.0)
+                                    .prefix("raio "),
+                            )
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                    }
+                    ShapeKind::Star { outer, inner, .. } => {
+                        if ui
+                            .add(
+                                egui::DragValue::new(outer)
+                                    .range(1.0..=4000.0)
+                                    .prefix("raio "),
+                            )
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                        if ui
+                            .add(
+                                egui::DragValue::new(inner)
+                                    .range(0.1..=4000.0)
+                                    .prefix("interno "),
+                            )
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                    }
+                }
+                if color_edit(ui, &mut shape.fill) {
+                    changed = true;
+                }
+            }
+            Some(LayerKind::Image { path })
+            | Some(LayerKind::Video { path })
+            | Some(LayerKind::Audio { path }) => {
+                crate::kit::section(ui, "arquivo", p);
+                ui.label(RichText::new(path.as_str()).size(10.0).color(p.faint));
+                if ui
+                    .add(egui::TextEdit::singleline(path).desired_width(f32::INFINITY))
+                    .changed()
+                {
+                    changed = true;
+                }
+            }
+            None => {}
+        }
+
+        ui.add_space(6.0);
+        crate::kit::hairline(ui, p);
+        ui.horizontal(|ui| {
+            if crate::kit::quiet(ui, Some(crate::icons::COPY), "duplicar", p).clicked() {
+                duplicate = true;
+            }
+            if crate::kit::quiet(ui, Some(crate::icons::TRASH_2), "apagar", p).clicked() {
+                delete = true;
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(RichText::new("⌘D · delete").size(8.5).color(p.faint));
+            });
+        });
+
+        if changed {
+            self.comp.layers[i] = layer;
+            self.bump();
+        }
+        if duplicate {
+            self.duplicate_layer();
+        }
+        if delete {
+            self.delete_selected();
+        }
+        changed
+    }
+
+    fn effects_panel(&mut self, ui: &mut egui::Ui, p: Palette) -> bool {
+        let mut changed = false;
+        crate::studios::chrome::panel_head(ui, Some(crate::icons::SPARKLES), "efeitos", p);
+        crate::kit::search_field(ui, &mut self.effect_search, "buscar efeito", p);
+        ui.add_space(3.0);
+        let q = self.effect_search.to_lowercase();
+        let mut apply: Option<EffectPreset> = None;
+        let mut layer = self.selected.and_then(|i| self.comp.layers.get(i).cloned());
+        egui::ScrollArea::vertical()
+            .id_salt("cinema-effects-list")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                for preset in EffectPreset::ALL {
+                    if !preset.matches(&q) {
+                        continue;
+                    }
+                    let (rect, r) = ui.allocate_exact_size(
+                        egui::vec2(ui.available_width(), 24.0),
+                        Sense::click(),
+                    );
+                    if r.hovered() {
+                        ui.painter().rect_filled(rect, 4.0, p.bg_hover);
+                    }
+                    ui.painter().text(
+                        egui::pos2(rect.left() + 4.0, rect.center().y),
+                        egui::Align2::LEFT_CENTER,
+                        preset.icon(),
+                        crate::kit::icon_font(12.0),
+                        p.muted,
+                    );
+                    ui.painter().text(
+                        egui::pos2(rect.left() + 22.0, rect.center().y),
+                        egui::Align2::LEFT_CENTER,
+                        preset.label(),
+                        FontId::proportional(11.0),
+                        p.text,
+                    );
+                    ui.painter().text(
+                        egui::pos2(rect.right() - 10.0, rect.center().y),
+                        egui::Align2::RIGHT_CENTER,
+                        crate::icons::PLUS,
+                        crate::kit::icon_font(11.0),
+                        p.faint,
+                    );
+                    if r.on_hover_text(preset.hint()).clicked() {
+                        apply = Some(preset);
+                    }
+                }
+                if apply.is_none() && EffectPreset::ALL.iter().all(|p| !p.matches(&q)) {
+                    ui.label(
+                        RichText::new("nenhum efeito com esse nome.")
+                            .size(10.0)
+                            .color(p.faint),
+                    );
+                }
+                ui.add_space(4.0);
+                crate::kit::hairline(ui, p);
+                if let Some(l) = layer.as_mut() {
+                    ui.label(
+                        RichText::new("na camada")
+                            .font(crate::kit::medium(10.5))
+                            .color(p.muted),
+                    );
+                    if l.effects.is_empty() {
+                        ui.label(
+                            RichText::new("sem efeitos. clique num acima para aplicar.")
+                                .size(9.5)
+                                .color(p.faint),
+                        );
+                    }
+                    let mut remove = None;
+                    for (ei, e) in l.effects.iter_mut().enumerate() {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(e.label()).size(10.5).color(p.text));
+                            if crate::kit::icon_button_sized(
+                                ui,
+                                crate::icons::X,
+                                "tirar",
+                                false,
+                                p,
+                                18.0,
+                                11.0,
+                            )
+                            .clicked()
+                            {
+                                remove = Some(ei);
+                            }
+                        });
+                        if effect_controls(ui, e, ei, p) {
+                            changed = true;
+                        }
+                        ui.add_space(2.0);
+                    }
+                    if let Some(k) = remove {
+                        l.effects.remove(k);
+                        changed = true;
+                    }
+                } else {
+                    ui.label(
+                        RichText::new("escolha uma camada para ver os efeitos dela.")
+                            .size(9.5)
+                            .color(p.faint),
+                    );
+                }
+            });
+        if let Some(preset) = apply {
+            if let Some(l) = layer.as_mut() {
+                push_preset(l, preset);
+                changed = true;
+            }
+        }
+        if changed {
+            if let (Some(i), Some(l)) = (self.selected, layer) {
+                self.comp.layers[i] = l;
+                self.bump();
+            }
+        }
+        changed
+    }
+
+    fn bottom_panel(&mut self, ui: &mut egui::Ui, p: Palette) -> bool {
+        let mut export = false;
+        egui::Panel::top(ui.id().with("cinema-bottom-tabs"))
+            .exact_size(26.0)
+            .show_separator_line(false)
+            .frame(bar_frame(p))
+            .show_inside(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    for tab in BottomTab::ALL {
+                        if text_tab(ui, tab.label(), self.bottom_tab == tab, p).clicked() {
+                            self.bottom_tab = tab;
+                        }
+                    }
+                });
+            });
+        egui::CentralPanel::default()
+            .frame(panel_frame(p))
+            .show_inside(ui, |ui| match self.bottom_tab {
+                BottomTab::Timeline => {
+                    self.timeline(ui, p);
+                }
+                BottomTab::Queue => {
+                    export = self.render_queue(ui, p);
+                }
+            });
+        export
+    }
+
+    fn view_range(&self) -> (f64, f64) {
+        let total = self.comp.duration.max(0.1);
+        if self.tl_span <= 0.0 || self.tl_span >= total {
+            (0.0, total)
+        } else {
+            let span = self.tl_span.clamp(0.05, total);
+            let start = self.tl_start.clamp(0.0, (total - span).max(0.0));
+            (start, start + span)
+        }
+    }
+
+    fn zoom_timeline(&mut self, factor: f64) {
+        let total = self.comp.duration.max(0.1);
+        let (v0, v1) = self.view_range();
+        let span = (v1 - v0).max(1e-3);
+        let new_span = (span / factor).clamp(total / 64.0, total);
+        if new_span >= total * 0.999 {
+            self.tl_start = 0.0;
+            self.tl_span = 0.0;
+            return;
+        }
+        let center = if self.time >= v0 && self.time <= v1 {
+            self.time
+        } else {
+            (v0 + v1) / 2.0
+        };
+        self.tl_start = (center - new_span / 2.0).clamp(0.0, (total - new_span).max(0.0));
+        self.tl_span = new_span;
+    }
+
+    fn add_marker(&mut self) {
+        let t = self.time.clamp(0.0, self.comp.duration);
+        if self.comp.markers.iter().all(|m| (*m - t).abs() > 1e-4) {
+            self.comp.markers.push(t);
+            self.comp
+                .markers
+                .sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            self.bump();
+        }
+    }
+
+    fn timeline(&mut self, ui: &mut egui::Ui, p: Palette) -> bool {
+        let mut changed = false;
+        let mut add: Option<LayerKind> = None;
+        let mut duplicate = false;
+        let mut delete = false;
+        let mut move_up = false;
+        let mut move_down = false;
+        let mut marker = false;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 3.0;
+            egui::ComboBox::from_id_salt("cinema-add-layer")
+                .width(84.0)
+                .selected_text("+ camada")
+                .show_ui(ui, |ui| {
+                    if ui.selectable_label(false, "texto").clicked() {
+                        add = Some(LayerKind::Text {
+                            text: TextSpec::default(),
+                        });
+                    }
+                    if ui.selectable_label(false, "sólido").clicked() {
+                        add = Some(LayerKind::Solid {
+                            color: [0.1, 0.1, 0.12],
+                        });
+                    }
+                    if ui.selectable_label(false, "forma").clicked() {
+                        add = Some(LayerKind::Shape {
+                            shape: ShapeSpec::default(),
+                        });
+                    }
+                    if ui.selectable_label(false, "imagem…").clicked() {
+                        if let Some(f) = rfd::FileDialog::new()
+                            .add_filter("imagens", &["png", "jpg", "jpeg", "webp", "gif"])
+                            .pick_file()
+                        {
+                            add = Some(LayerKind::Image {
+                                path: f.to_string_lossy().into_owned(),
+                            });
+                        }
+                    }
+                    if ui.selectable_label(false, "vídeo…").clicked() {
+                        if let Some(f) = rfd::FileDialog::new()
+                            .add_filter("vídeos", &["mp4", "mov", "mkv", "webm", "m4v"])
+                            .pick_file()
+                        {
+                            add = Some(LayerKind::Video {
+                                path: f.to_string_lossy().into_owned(),
+                            });
+                        }
+                    }
+                });
+            ui.separator();
+            if crate::kit::icon_button_sized(
+                ui,
+                crate::icons::ARROW_UP,
+                "subir",
+                false,
+                p,
+                22.0,
+                12.0,
+            )
+            .clicked()
+            {
+                move_up = true;
+            }
+            if crate::kit::icon_button_sized(
+                ui,
+                crate::icons::ARROW_DOWN,
+                "descer",
+                false,
+                p,
+                22.0,
+                12.0,
+            )
+            .clicked()
+            {
+                move_down = true;
+            }
+            if crate::kit::icon_button_sized(
+                ui,
+                crate::icons::COPY,
+                "duplicar",
+                false,
+                p,
+                22.0,
+                12.0,
+            )
+            .clicked()
+            {
+                duplicate = true;
+            }
+            if crate::kit::icon_button_sized(
+                ui,
+                crate::icons::TRASH_2,
+                "apagar",
+                false,
+                p,
+                22.0,
+                12.0,
+            )
+            .clicked()
+            {
+                delete = true;
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if crate::kit::icon_button_sized(
+                    ui,
+                    crate::icons::ZOOM_IN,
+                    "aproximar",
+                    false,
+                    p,
+                    22.0,
+                    12.0,
+                )
+                .clicked()
+                {
+                    self.zoom_timeline(1.6);
+                }
+                if crate::kit::quiet(ui, None, "ajustar", p).clicked() {
+                    self.tl_span = 0.0;
+                    self.tl_start = 0.0;
+                }
+                if crate::kit::icon_button_sized(
+                    ui,
+                    crate::icons::ZOOM_OUT,
+                    "afastar",
+                    false,
+                    p,
+                    22.0,
+                    12.0,
+                )
+                .clicked()
+                {
+                    self.zoom_timeline(1.0 / 1.6);
+                }
+                if crate::kit::quiet(ui, Some(crate::icons::BOOKMARK_PLUS), "marcar", p).clicked() {
+                    marker = true;
+                }
+                ui.label(
+                    RichText::new(format!("{} camadas", self.comp.layers.len()))
+                        .size(9.0)
+                        .color(p.faint),
+                );
+            });
+        });
+        if let Some(k) = add {
+            self.add_menu_layer(k);
+            changed = true;
+        }
+        if move_up {
+            self.move_layer(true);
+            changed = true;
+        }
+        if move_down {
+            self.move_layer(false);
+            changed = true;
+        }
+        if duplicate {
+            self.duplicate_layer();
+            changed = true;
+        }
+        if delete {
+            self.delete_selected();
+            changed = true;
+        }
+        if marker {
+            self.add_marker();
+            changed = true;
+        }
+        crate::kit::hairline(ui, p);
+
+        let full = ui.available_rect_before_wrap();
+        if full.height() < 24.0 {
+            return changed;
+        }
+        if self.rel.is_none() {
+            ui.painter().text(
+                full.center(),
+                egui::Align2::CENTER_CENTER,
+                "nenhuma composição",
+                FontId::proportional(11.0),
+                p.faint,
+            );
+            return changed;
+        }
+
+        let name_w = 178.0_f32.min(full.width() * 0.5);
+        let split = full.left() + name_w;
+        let ruler_h = 18.0;
+        let ruler = Rect::from_min_max(full.min, egui::pos2(full.right(), full.top() + ruler_h));
+        let tape = Rect::from_min_max(
+            egui::pos2(split, full.top()),
+            egui::pos2(full.right(), full.top() + ruler_h),
+        );
+        let rows = Rect::from_min_max(egui::pos2(full.left(), ruler.bottom()), full.max);
+        let total = self.comp.duration.max(0.1);
+        let (v0, v1) = self.view_range();
+        let span = (v1 - v0).max(1e-3);
+        let x_of = |t: f64| tape.left() + (((t - v0) / span).clamp(0.0, 1.0) as f32) * tape.width();
+        let t_of = |x: f32| {
+            (v0 + ((x - tape.left()) / tape.width().max(1.0)) as f64 * span).clamp(0.0, total)
+        };
+
+        ui.painter().rect_filled(full, 0.0, p.bg);
+        ui.painter().rect_filled(ruler, 0.0, p.bg_secondary);
+        ui.painter()
+            .vline(split, full.y_range(), Stroke::new(1.0_f32, p.border));
+        ui.painter().text(
+            egui::pos2(full.left() + 6.0, ruler.center().y),
+            egui::Align2::LEFT_CENTER,
+            "camadas",
+            FontId::proportional(8.0),
+            p.faint,
+        );
+
+        let step = nice_step(span / (tape.width() / 78.0).max(2.0) as f64);
+        let mut t = (v0 / step).floor() * step;
+        while t <= v1 + 1e-6 {
+            let x = x_of(t);
+            ui.painter()
+                .vline(x, ruler.y_range(), Stroke::new(0.6_f32, p.border));
+            let label = if step < 1.0 {
+                format!("{t:.1}s")
+            } else {
+                format!("{t:.0}s")
+            };
+            ui.painter().text(
+                egui::pos2(x + 3.0, ruler.top() + 2.0),
+                egui::Align2::LEFT_TOP,
+                label,
+                FontId::proportional(8.5),
+                p.faint,
+            );
+            t += step;
+        }
+        for m in &self.comp.markers {
+            if *m >= v0 && *m <= v1 {
+                let x = x_of(*m);
+                ui.painter()
+                    .vline(x, ruler.y_range(), Stroke::new(0.8_f32, p.accent_soft));
+                ui.painter().rect_filled(
+                    Rect::from_center_size(
+                        egui::pos2(x, ruler.bottom() - 2.0),
+                        egui::vec2(3.0, 4.0),
+                    ),
+                    1.0,
+                    p.accent_soft,
+                );
+            }
+        }
+
+        // drag the playhead from the ruler
+        let rresp = ui.interact(ruler, ui.id().with("cinema-ruler"), Sense::click_and_drag());
+        if (rresp.clicked() || rresp.dragged())
+            && rresp
+                .interact_pointer_pos()
+                .is_some_and(|pos| pos.x >= split)
+        {
+            if let Some(pos) = rresp.interact_pointer_pos() {
+                let mut t = t_of(pos.x);
+                if self.snap {
+                    let fps = self.comp.fps.max(1.0);
+                    t = (t * fps).round() / fps;
+                    let reach = 10.0 / tape.width().max(1.0) as f64 * span;
+                    if let Some(m) = self
+                        .comp
+                        .markers
+                        .iter()
+                        .copied()
+                        .filter(|m| (m - t).abs() <= reach)
+                        .min_by(|a, b| {
+                            (a - t)
+                                .abs()
+                                .partial_cmp(&(b - t).abs())
+                                .unwrap_or(std::cmp::Ordering::Equal)
+                        })
+                    {
+                        t = m;
+                    }
+                }
+                self.time = t.clamp(0.0, total);
+                self.playing = false;
+            }
+        }
+
+        // rows: the layer stack, top layer first
+        let row_h = 22.0;
+        let n = self.comp.layers.len();
+        let max_scroll = (n as f32 * row_h - rows.height()).max(0.0);
+        if ui.rect_contains_pointer(rows) {
+            let dy = ui.input(|i| i.smooth_scroll_delta.y);
+            if dy.abs() > 0.1 {
+                self.tl_scroll = (self.tl_scroll - dy).clamp(0.0, max_scroll);
+            }
+        }
+        self.tl_scroll = self.tl_scroll.clamp(0.0, max_scroll);
+        let mut pick_row: Option<(usize, bool)> = None;
+        let mut pick_key: Option<(u64, Prop, usize, f64)> = None;
+        let mut toggle_eye: Option<usize> = None;
+        for vrow in 0..n {
+            let i = n - 1 - vrow;
+            let y = rows.top() + vrow as f32 * row_h - self.tl_scroll;
+            if y + row_h < rows.top() || y > rows.bottom() {
+                continue;
+            }
+            let l = &self.comp.layers[i];
+            let selected = self.multi.contains(&l.id);
+            let rr = Rect::from_min_max(
+                egui::pos2(rows.left(), y),
+                egui::pos2(rows.right(), (y + row_h - 2.0).min(rows.bottom())),
+            );
+            if rr.height() < 2.0 {
+                continue;
+            }
+            let bar_area = Rect::from_min_max(
+                egui::pos2(split + 4.0, rr.top()),
+                egui::pos2(rr.right() - 4.0, rr.bottom()),
+            );
+            if selected {
+                ui.painter().rect_filled(
+                    Rect::from_min_max(rr.min, egui::pos2(split, rr.bottom())),
+                    3.0,
+                    p.accent_soft,
+                );
+                ui.painter().rect_filled(
+                    Rect::from_min_size(rr.min, egui::vec2(2.0, rr.height())),
+                    1.0,
+                    p.accent_strong,
+                );
+            } else if ui.rect_contains_pointer(rr) {
+                ui.painter().rect_filled(
+                    Rect::from_min_max(rr.min, egui::pos2(split, rr.bottom())),
+                    3.0,
+                    p.bg_hover,
+                );
+            }
+            let row_resp = ui.interact(rr, egui::Id::new(("cinema-trow", l.id)), Sense::click());
+            if row_resp.clicked() {
+                let add_sel = ui.input(|i| i.modifiers.command || i.modifiers.shift);
+                pick_row = Some((i, add_sel));
+            }
+            let eye = Rect::from_center_size(
+                egui::pos2(rr.left() + 10.0, rr.center().y),
+                egui::vec2(18.0, 18.0),
+            );
+            let er = ui.interact(eye, egui::Id::new(("cinema-eye", l.id)), Sense::click());
+            ui.painter().text(
+                eye.center(),
+                egui::Align2::CENTER_CENTER,
+                if l.enabled {
+                    crate::icons::EYE
+                } else {
+                    crate::icons::EYE_OFF
+                },
+                crate::kit::icon_font(11.0),
+                if l.enabled { p.muted } else { p.faint },
+            );
+            if er.clicked() {
+                toggle_eye = Some(i);
+            }
+            let name = if l.name.is_empty() {
+                l.kind.as_ref().map(LayerKind::label).unwrap_or("camada")
+            } else {
+                l.name.as_str()
+            };
+            let mut job = egui::text::LayoutJob::single_section(
+                name.to_string(),
+                egui::TextFormat {
+                    font_id: FontId::proportional(10.0),
+                    color: if selected { p.text } else { p.muted },
+                    ..Default::default()
+                },
+            );
+            job.wrap =
+                egui::text::TextWrapping::truncate_at_width((split - rr.left() - 58.0).max(20.0));
+            let g = ui.fonts_mut(|f| f.layout_job(job));
+            ui.painter().galley(
+                egui::pos2(rr.left() + 24.0, rr.center().y - g.size().y / 2.0),
+                g,
+                p.text,
+            );
+            ui.painter().text(
+                egui::pos2(split - 6.0, rr.center().y),
+                egui::Align2::RIGHT_CENTER,
+                l.kind.as_ref().map(LayerKind::label).unwrap_or("?"),
+                FontId::proportional(8.0),
+                p.faint,
+            );
+
+            let a = x_of(l.start);
+            let b = x_of(l.end(total));
+            let clip = Rect::from_min_max(
+                egui::pos2(a, bar_area.top()),
+                egui::pos2(b.max(a + 2.0), bar_area.bottom()),
+            );
+            ui.painter().rect_filled(
+                clip,
+                2.0,
+                if selected { p.accent_soft } else { p.bg_active },
+            );
+            if selected {
+                ui.painter().rect_stroke(
+                    clip,
+                    2.0,
+                    Stroke::new(1.0_f32, p.accent_strong),
+                    egui::StrokeKind::Inside,
+                );
+            }
+            for k in self.keys(i) {
+                let x = x_of(l.start + k);
+                if x < tape.left() - 2.0 || x > tape.right() + 2.0 {
+                    continue;
+                }
+                let c = egui::pos2(x, bar_area.center().y);
+                let here = self.keysel.is_some_and(|s| {
+                    s.layer == l.id
+                        && s.prop
+                            .time(l, s.index)
+                            .is_some_and(|t| (t - k).abs() < 1e-6)
+                });
+                let color = if here {
+                    p.accent_strong
+                } else if selected {
+                    p.text
+                } else {
+                    p.muted
+                };
+                ui.painter().add(egui::epaint::PathShape::convex_polygon(
+                    vec![
+                        c + egui::vec2(0.0, -3.5),
+                        c + egui::vec2(3.5, 0.0),
+                        c + egui::vec2(0.0, 3.5),
+                        c + egui::vec2(-3.5, 0.0),
+                    ],
+                    color,
+                    Stroke::NONE,
+                ));
+                if here {
+                    ui.painter()
+                        .circle_stroke(c, 5.5, Stroke::new(0.9_f32, p.accent_soft));
+                }
+                let hit = Rect::from_center_size(c, egui::vec2(11.0, 11.0));
+                if ui
+                    .interact(
+                        hit,
+                        egui::Id::new(("cinema-key", l.id, (k * 1000.0).round() as i64)),
+                        Sense::click(),
+                    )
+                    .clicked()
+                {
+                    for prop in Prop::ALL {
+                        if let Some(ki) = (0..prop.len_of(l))
+                            .find(|ki| prop.time(l, *ki).is_some_and(|t| (t - k).abs() < 1e-6))
+                        {
+                            pick_key = Some((l.id, prop, ki, k));
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        for m in &self.comp.markers {
+            if *m >= v0 && *m <= v1 {
+                let x = x_of(*m);
+                ui.painter()
+                    .vline(x, rows.y_range(), Stroke::new(0.5_f32, p.border));
+            }
+        }
+        let play_x = x_of(self.time);
+        ui.painter().vline(
+            play_x,
+            full.y_range(),
+            Stroke::new(1.2_f32, p.accent_strong),
+        );
+        let top = egui::pos2(play_x, ruler.top() + 1.0);
+        ui.painter().add(egui::epaint::PathShape::convex_polygon(
+            vec![top, top + egui::vec2(4.5, 6.0), top + egui::vec2(-4.5, 6.0)],
+            p.accent_strong,
+            Stroke::NONE,
+        ));
+        if self.tl_scroll > 0.0 {
+            ui.painter().text(
+                egui::pos2(full.right() - 4.0, rows.bottom() - 2.0),
+                egui::Align2::RIGHT_BOTTOM,
+                "role para ver mais camadas",
+                FontId::proportional(8.0),
+                p.faint,
+            );
+        }
+
+        if let Some(i) = toggle_eye {
+            if let Some(l) = self.comp.layers.get_mut(i) {
+                l.enabled = !l.enabled;
+                self.bump();
+            }
+        }
+        if let Some((i, add_sel)) = pick_row {
+            if i < self.comp.layers.len() {
+                let id = self.comp.layers[i].id;
+                if add_sel {
+                    if let Some(pos) = self.multi.iter().position(|x| *x == id) {
+                        if self.multi.len() > 1 {
+                            self.multi.remove(pos);
+                        }
+                    } else {
+                        self.multi.push(id);
+                    }
+                } else {
+                    self.multi = vec![id];
+                }
+                self.selected = Some(i);
+            }
+        }
+        if let Some((layer_id, prop, index, local)) = pick_key {
+            if let Some(i) = self.comp.layers.iter().position(|l| l.id == layer_id) {
+                self.selected = Some(i);
+                self.multi = vec![layer_id];
+                self.keysel = Some(KeySel {
+                    layer: layer_id,
+                    prop,
+                    index,
+                });
+                self.time = (self.comp.layers[i].start + local).clamp(0.0, self.comp.duration);
+                self.tab = Tab::Curve;
+                self.right_tab = RightTab::Properties;
+            }
+        }
+        changed
+    }
+
+    fn render_queue(&mut self, ui: &mut egui::Ui, p: Palette) -> bool {
+        let mut export = false;
+        crate::studios::chrome::panel_head(ui, Some(crate::icons::FILM), "fila de renderização", p);
+        if self.rel.is_none() {
+            ui.add_space(8.0);
+            ui.label(
+                RichText::new("fila vazia. crie ou abra uma composição para renderizar.")
+                    .size(11.0)
+                    .color(p.faint),
+            );
+            return false;
+        }
+        ui.add_space(4.0);
+        let (head, _) =
+            ui.allocate_exact_size(egui::vec2(ui.available_width(), 18.0), Sense::hover());
+        let mono = FontId::monospace(8.5);
+        ui.painter().text(
+            egui::pos2(head.left() + 4.0, head.center().y),
+            egui::Align2::LEFT_CENTER,
+            "composição",
+            mono.clone(),
+            p.faint,
+        );
+        ui.painter().text(
+            egui::pos2(head.right() - 230.0, head.center().y),
+            egui::Align2::LEFT_CENTER,
+            "especificação",
+            mono.clone(),
+            p.faint,
+        );
+        ui.painter().text(
+            egui::pos2(head.right() - 4.0, head.center().y),
+            egui::Align2::RIGHT_CENTER,
+            "estado",
+            mono,
+            p.faint,
+        );
+        let (row, _) =
+            ui.allocate_exact_size(egui::vec2(ui.available_width(), 34.0), Sense::hover());
+        ui.painter().rect_filled(row, 4.0, p.bg);
+        ui.painter().text(
+            egui::pos2(row.left() + 8.0, row.center().y),
+            egui::Align2::LEFT_CENTER,
+            &self.comp.name,
+            FontId::proportional(11.0),
+            p.text,
+        );
+        ui.painter().text(
+            egui::pos2(row.right() - 230.0, row.center().y),
+            egui::Align2::LEFT_CENTER,
+            format!(
+                "{}×{} · {:.0} fps · {:.2} s · h.264",
+                self.comp.width, self.comp.height, self.comp.fps, self.comp.duration
+            ),
+            FontId::monospace(9.0),
+            p.muted,
+        );
+        let state = if self.export.is_some() {
+            "renderizando…"
+        } else if self.last_export.is_some() {
+            "pronto"
+        } else {
+            "na fila"
+        };
+        ui.painter().text(
+            egui::pos2(row.right() - 8.0, row.center().y),
+            egui::Align2::RIGHT_CENTER,
+            state,
+            FontId::proportional(9.5),
+            if self.export.is_some() {
+                p.accent_strong
+            } else {
+                p.faint
+            },
+        );
+
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            let label = if self.export.is_some() {
+                "renderizando…"
+            } else {
+                "exportar MP4"
+            };
+            if crate::kit::primary(ui, label, p).clicked() && self.export.is_none() {
+                export = true;
+            }
+            ui.label(
+                RichText::new("ffmpeg · a composição inteira")
+                    .size(9.0)
+                    .color(p.faint),
+            );
+        });
+        if let Some(path) = &self.last_export {
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(format!("último: {path}"))
+                    .size(9.0)
+                    .color(p.faint),
+            );
+        }
+        if let Some(status) = &self.status {
+            ui.add_space(2.0);
+            ui.label(RichText::new(status).size(9.5).color(p.muted));
+        }
+        export
+    }
 }
 
 impl App {
     pub(crate) fn cinema_ui(&mut self, st: &mut Studio, ui: &mut egui::Ui) -> bool {
         let p = self.palette;
-        let act = header(self, st, ui, "cinema studio", "composição, keyframes, motion design");
+        let act = header(
+            self,
+            st,
+            ui,
+            "cinema studio",
+            "composição, keyframes, motion design",
+        );
         if act.back {
             if let Some(root) = self.vault.as_ref().map(|v| v.root.clone()) {
                 st.cinema.save(&root);
@@ -1333,7 +5582,9 @@ impl App {
             }
             return false;
         }
-        let Some(root) = self.vault.as_ref().map(|v| v.root.clone()) else { return true };
+        let Some(root) = self.vault.as_ref().map(|v| v.root.clone()) else {
+            return true;
+        };
         st.cinema.poll_export(&root);
         st.cinema.sync_multi();
         if st.cinema.export.is_some() {
@@ -1348,894 +5599,155 @@ impl App {
             }
             ui.ctx().request_repaint_after(Duration::from_millis(33));
         }
-        st.cinema.ensure_preview(ui.ctx(), &root);
+        let ctx = ui.ctx().clone();
+        st.cinema.shortcuts(&ctx, &root);
+        st.cinema.ensure_preview(&ctx, &root);
 
-        let mut save = false;
-        let mut export = false;
-        let mut import = false;
-        let mut native_save = false;
-        let mut native_open = false;
-        let mut ecproj_out = false;
-        let mut open_project: Option<String> = None;
-        let project_list = st.cinema.projects.clone();
-
-        // The menu line: the shape of the compositors we follow, in the
-        // house's quiet voice. The composition bar below carries the values.
-        let mut menu_add: Option<LayerKind> = None;
-        let mut menu_effect: Option<Effect> = None;
-        let mut duplicate = false;
-        let mut delete_layer = false;
-        ui.horizontal(|ui| {
-            ui.add_space(2.0);
-            crate::studios::chrome::menu(ui, "arquivo", p, |ui| {
-                if crate::kit::menu_item(ui, crate::icons::UPLOAD, "importar .ecproj (EffectCraft)", p) { import = true; ui.close(); }
-                if crate::kit::menu_item(ui, crate::icons::EXTERNAL_LINK, "exportar .ecproj (EffectCraft)", p) { ecproj_out = true; ui.close(); }
-                crate::kit::menu_sep(ui, p);
-                if crate::kit::menu_item(ui, crate::icons::FOLDER_OPEN, "abrir .tcinema", p) { native_open = true; ui.close(); }
-                if crate::kit::menu_item(ui, crate::icons::SAVE, "salvar .tcinema", p) { native_save = true; ui.close(); }
-                if st.cinema.rel.is_some() {
-                    crate::kit::menu_sep(ui, p);
-                    if crate::kit::menu_item(ui, crate::icons::SAVE, "salvar composição", p) { save = true; ui.close(); }
-                }
-                if !project_list.is_empty() {
-                    crate::kit::menu_sep(ui, p);
-                    for rel in &project_list {
-                        let name = rel.rsplit('/').next().unwrap_or(rel);
-                        if ui.selectable_label(st.cinema.rel.as_deref() == Some(rel.as_str()), name).clicked() {
-                            open_project = Some(rel.clone());
-                            ui.close();
-                        }
-                    }
-                }
-            });
-            crate::studios::chrome::menu(ui, "camada", p, |ui| {
-                if crate::kit::menu_item(ui, crate::icons::TYPE, "texto", p) { menu_add = Some(LayerKind::Text { text: TextSpec::default() }); ui.close(); }
-                if crate::kit::menu_item(ui, crate::icons::SQUARE, "sólido", p) { menu_add = Some(LayerKind::Solid { color: [0.1, 0.1, 0.12] }); ui.close(); }
-                if crate::kit::menu_item(ui, crate::icons::PENTAGON, "forma", p) { menu_add = Some(LayerKind::Shape { shape: ShapeSpec::default() }); ui.close(); }
-                if crate::kit::menu_item(ui, crate::icons::IMAGE, "imagem…", p) {
-                    if let Some(f) = rfd::FileDialog::new().add_filter("imagens", &["png", "jpg", "jpeg", "webp", "gif"]).pick_file() {
-                        menu_add = Some(LayerKind::Image { path: f.to_string_lossy().into_owned() });
-                    }
-                    ui.close();
-                }
-                if crate::kit::menu_item(ui, crate::icons::FILM, "vídeo…", p) {
-                    if let Some(f) = rfd::FileDialog::new().add_filter("vídeos", &["mp4", "mov", "mkv", "webm", "m4v"]).pick_file() {
-                        menu_add = Some(LayerKind::Video { path: f.to_string_lossy().into_owned() });
-                    }
-                    ui.close();
-                }
-                crate::kit::menu_sep(ui, p);
-                if crate::kit::menu_item(ui, crate::icons::COPY, "duplicar camada", p) { duplicate = true; ui.close(); }
-                if crate::kit::menu_item(ui, crate::icons::TRASH_2, "apagar camada", p) { delete_layer = true; ui.close(); }
-            });
-            crate::studios::chrome::menu(ui, "efeito", p, |ui| {
-                if crate::kit::menu_item(ui, crate::icons::DROPLET, "blur", p) { menu_effect = Some(Effect::Blur { radius: 8.0 }); ui.close(); }
-                if crate::kit::menu_item(ui, crate::icons::SPARKLES, "glow", p) { menu_effect = Some(Effect::Glow { radius: 20.0, intensity: 0.8, color: [1.0, 1.0, 1.0, 1.0] }); ui.close(); }
-                if crate::kit::menu_item(ui, crate::icons::SQUARE, "sombra", p) { menu_effect = Some(Effect::Shadow { radius: 12.0, dx: 8.0, dy: 10.0, color: [0.0, 0.0, 0.0, 0.7] }); ui.close(); }
-                if crate::kit::menu_item(ui, crate::icons::SUN, "rim light", p) { menu_effect = Some(Effect::RimLight { settings: techne_core::sprite_light::Settings::default() }); ui.close(); }
-                if crate::kit::menu_item(ui, crate::icons::FILTER, "retícula", p) { menu_effect = Some(Effect::Halftone { settings: techne_core::halftone::Halftone::default() }); ui.close(); }
-                if crate::kit::menu_item(ui, crate::icons::FILTER, "bordas rasgadas", p) { menu_effect = Some(Effect::TornEdges { settings: techne_core::halftone::TornEdges::default() }); ui.close(); }
-            });
-            crate::studios::chrome::menu(ui, "motion", p, |ui| {
-                if crate::kit::menu_item(ui, crate::icons::SPLINE, "curva e resposta (EaseIt)", p) { st.cinema.tab = Tab::Curve; ui.close(); }
-                if crate::kit::menu_item(ui, crate::icons::ALIGN_CENTER, "alinhar e distribuir (AlignIt)", p) { st.cinema.tab = Tab::Align; ui.close(); }
-                if crate::kit::menu_item(ui, crate::icons::SPARKLES, "presets rápidos (QuickIt)", p) { st.cinema.tab = Tab::Quick; ui.close(); }
-                crate::kit::menu_sep(ui, p);
-                if crate::kit::menu_item(ui, crate::icons::ALIGN_CENTER, "centralizar na composição", p) { st.cinema.align(AlignEdge::Center, &root); ui.close(); }
-                if crate::kit::menu_item(ui, crate::icons::LAYOUT_TEMPLATE, "mesmo tamanho", p) { st.cinema.match_size(&root); ui.close(); }
-                if crate::kit::menu_item(ui, crate::icons::FLIP_HORIZONTAL_2, "espelhar na horizontal", p) { st.cinema.flip(true); ui.close(); }
-            });
-            crate::studios::chrome::menu(ui, "ver", p, |ui| {
-                if crate::kit::menu_check(ui, st.cinema.safe, "área segura", p) { st.cinema.safe = !st.cinema.safe; ui.close(); }
-                crate::kit::menu_sep(ui, p);
-                if crate::kit::menu_item(ui, crate::icons::MAXIMIZE, "ajustar à janela", p) { st.cinema.zoom = 1.0; ui.close(); }
-                if crate::kit::menu_item(ui, crate::icons::ZOOM_IN, "50%", p) { st.cinema.zoom = 0.5; ui.close(); }
-                if crate::kit::menu_item(ui, crate::icons::ZOOM_IN, "100%", p) { st.cinema.zoom = 1.0; ui.close(); }
-            });
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.add_space(4.0);
-                if crate::kit::primary_icon(ui, crate::icons::DOWNLOAD, if st.cinema.export.is_some() { "exportando…" } else { "exportar MP4" }, p).clicked() && st.cinema.export.is_none() {
-                    export = true;
-                }
-                if crate::kit::quiet(ui, Some(crate::icons::DOWNLOAD), "baixar", p).on_hover_text("Baixar vídeo/áudio da internet").clicked() {
-                    st.cinema.downloads.open_video();
-                }
-                if st.cinema.rel.is_some() {
-                    ui.label(egui::RichText::new(format!("{}×{} · {} fps", st.cinema.comp.width, st.cinema.comp.height, st.cinema.comp.fps)).size(10.0).color(p.faint));
-                }
-            });
-        });
-        crate::kit::hairline(ui, p);
-        ui.horizontal(|ui| {
-            ui.add_space(4.0);
-            if st.cinema.rel.is_some() {
-                let mut name = st.cinema.comp.name.clone();
-                if ui.add(egui::TextEdit::singleline(&mut name).desired_width(150.0)).changed() {
-                    st.cinema.comp.name = name;
-                    st.cinema.bump();
-                }
-                let mut w = st.cinema.comp.width as i32;
-                if ui.add(egui::DragValue::new(&mut w).range(16..=7680).prefix("w ")).changed() {
-                    st.cinema.comp.width = w as u32;
-                    st.cinema.bump();
-                    st.cinema.cache.clear();
-                }
-                let mut h = st.cinema.comp.height as i32;
-                if ui.add(egui::DragValue::new(&mut h).range(16..=4320).prefix("h ")).changed() {
-                    st.cinema.comp.height = h as u32;
-                    st.cinema.bump();
-                    st.cinema.cache.clear();
-                }
-                let mut fps = st.cinema.comp.fps;
-                if ui.add(egui::DragValue::new(&mut fps).range(1.0..=120.0).suffix(" fps")).changed() {
-                    st.cinema.comp.fps = fps;
-                    st.cinema.bump();
-                }
-                let mut dur = st.cinema.comp.duration;
-                if ui.add(egui::DragValue::new(&mut dur).range(0.2..=3600.0).suffix(" s")).changed() {
-                    st.cinema.comp.duration = dur;
-                    st.cinema.bump();
-                }
-                if crate::kit::quiet(ui, Some(crate::icons::SAVE), "salvar", p).clicked() {
-                    save = true;
-                }
-            } else {
-                ui.label(egui::RichText::new("nenhuma composição aberta").size(12.0).color(p.faint));
-                ui.add(egui::TextEdit::singleline(&mut st.cinema.new_name).hint_text("nome da composição").desired_width(180.0));
-                if crate::kit::primary(ui, "nova composição", p).clicked() {
-                    let name = st.cinema.new_name.clone();
-                    st.cinema.create(&root, &name);
-                    st.cinema.new_name.clear();
-                }
-                if !st.cinema.projects.is_empty() {
-                    egui::ComboBox::from_id_salt("cinema-open").width(220.0).selected_text("abrir filme").show_ui(ui, |ui| {
-                        for rel in &project_list {
-                            let name = rel.rsplit('/').next().unwrap_or(rel);
-                            if ui.selectable_label(false, name).clicked() {
-                                open_project = Some(rel.clone());
-                            }
-                        }
-                    });
-                }
-            }
-        });
-        if let Some(k) = menu_add {
-            st.cinema.add_menu_layer(k);
-        }
-        if let Some(e) = menu_effect {
-            if let Some(i) = st.cinema.selected {
-                if let Some(l) = st.cinema.comp.layers.get_mut(i) {
-                    l.effects.push(e);
-                    st.cinema.bump();
-                }
-            }
-        }
-        if duplicate { st.cinema.duplicate_layer(); }
-        if delete_layer {
-            if let Some(i) = st.cinema.selected {
-                if i < st.cinema.comp.layers.len() {
-                    st.cinema.comp.layers.remove(i);
-                    st.cinema.selected = if st.cinema.comp.layers.is_empty() { None } else { Some(i.min(st.cinema.comp.layers.len() - 1)) };
-                    st.cinema.bump();
-                }
-            }
-        }
-        if native_save {
-            let content = serde_json::to_value(&st.cinema.comp).unwrap_or_default();
-            let mut pkg = Package::new(Kind::Cinema, &st.cinema.comp.name, content);
-            if let Some(rel) = &st.cinema.rel { pkg = pkg.with_source(rel); }
-            let rel = format!("Filmes/{}.tcinema", techne_core::techne::slug(&st.cinema.comp.name));
-            match pkg.save(&root.join(&rel)) {
-                Ok(()) => { st.cinema.rel = Some(Comp::rel(&st.cinema.comp.name)); st.cinema.status = Some(format!("Salvo em {rel}")); st.cinema.dirty = false; }
-                Err(e) => st.cinema.error = Some(e),
-            }
-        }
-        if native_open {
-            if let Some(path) = rfd::FileDialog::new().add_filter("Techne cinema", &["tcinema"]).pick_file() {
-                let rel = path.strip_prefix(&root).map(|p| p.to_string_lossy().replace('\\', "/")).unwrap_or_else(|_| path.to_string_lossy().into_owned());
-                st.cinema.open(&root, &rel);
-            }
-        }
-        if ecproj_out {
-            let rel = format!("Filmes/{}.ecproj", techne_core::techne::slug(&st.cinema.comp.name));
-            match std::fs::write(root.join(&rel), serde_json::to_vec_pretty(&st.cinema.comp.to_ecproj()).unwrap_or_default()) {
-                Ok(()) => st.cinema.status = Some(format!("EffectCraft: {rel}")),
-                Err(e) => st.cinema.error = Some(e.to_string()),
-            }
-        }
-        if let Some(rel) = open_project.clone() {
-            st.cinema.open(&root, &rel);
-        }
-        if save {
-            st.cinema.save(&root);
-            st.cinema.status = Some("Composição salva.".into());
-        }
-        if import {
-            if let Some(path) = rfd::FileDialog::new().add_filter("EffectCraft", &["ecproj"]).pick_file() {
-                if let Ok(text) = std::fs::read_to_string(&path) {
-                    match techne_core::compositor::from_ecproj(&text) {
-                        Ok(c) => {
-                            st.cinema.comp = c;
-                            st.cinema.rel = Some(Comp::rel(&st.cinema.comp.name));
-                            st.cinema.selected = st.cinema.comp.layers.len().checked_sub(1);
-                            st.cinema.multi = st.cinema.comp.layers.last().map(|l| vec![l.id]).unwrap_or_default();
-                            st.cinema.keysel = None;
-                            st.cinema.time = 0.0;
-                            st.cinema.dirty = true;
-                            st.cinema.cache.clear();
-                            st.cinema.revision += 1;
-                            st.cinema.preview = None;
-                            st.cinema.status = Some(format!("Importado de {}", path.display()));
-                        }
-                        Err(e) => st.cinema.error = Some(e),
-                    }
-                }
-            }
-        }
-        if export {
-            st.cinema.save(&root);
-            if let Some(rel) = st.cinema.rel.clone() {
-                let comp = st.cinema.comp.clone();
-                let out_rel = Comp::export_rel(&rel);
-                let out = root.join(&out_rel);
-                let root2 = root.clone();
-                let (tx, rx) = mpsc::channel();
-                st.cinema.export = Some(rx);
-                st.cinema.status = Some("Renderizando o MP4…".into());
-                std::thread::spawn(move || {
-                    let _ = tx.send(comp.export(&root2, &rel, &out));
-                });
-            }
-        }
-        let downloaded = st.cinema.downloads.ui(ui.ctx(), &root, p);
-        if !downloaded.is_empty() {
-            if let Some(v) = self.vault.as_mut() { v.rescan(); }
-            st.cinema.refresh(&root);
-            let mut inside = false;
-            for path in downloaded {
-                if let Ok(rel) = path.strip_prefix(&root) {
-                    inside = true;
-                    let rel = rel.to_string_lossy().replace('\\', "/");
-                    st.cinema.busy_add(&rel);
-                }
-            }
-            st.cinema.status = Some(if inside {
-                "Vídeo baixado e posto na mídia do cofre.".into()
-            } else {
-                "Vídeo baixado para a pasta escolhida.".into()
-            });
-        }
-        if let Some(e) = &st.cinema.error {
-            ui.label(egui::RichText::new(e).size(11.5).color(p.error));
-        }
-        if let Some(s) = &st.cinema.status {
-            ui.label(egui::RichText::new(s).size(11.5).color(p.muted));
-        }
-        crate::kit::hairline(ui, p);
-        if st.cinema.rel.is_none() {
-            ui.vertical_centered(|ui| {
-                ui.add_space(ui.available_height() * 0.18);
-                ui.label(crate::kit::icon(crate::icons::CLAPPERBOARD, 34.0).color(p.faint));
-                ui.add_space(12.0);
-                ui.label(egui::RichText::new("Uma composição é uma pilha de camadas").font(crate::kit::medium(17.0)).color(p.text));
-                ui.add_space(4.0);
-                ui.label(egui::RichText::new("Texto, sólidos, formas, imagens e vídeos com transform, opacidade, keyframes e efeitos.\nImporte um .ecproj do EffectCraft ou comece uma composição nova.").size(12.5).color(p.muted));
-            });
-            return true;
-        }
-
-        // transport
-        let total = st.cinema.comp.duration;
-        ui.horizontal(|ui| {
-            ui.add_space(4.0);
-            if crate::kit::icon_button(ui, if st.cinema.playing { crate::icons::PAUSE } else { crate::icons::PLAY }, "tocar", st.cinema.playing, p).clicked() {
-                st.cinema.playing = !st.cinema.playing;
-                st.cinema.tick = Instant::now();
-            }
-            if crate::kit::icon_button(ui, crate::icons::SKIP_BACK, "início", false, p).clicked() {
-                st.cinema.time = 0.0;
-                st.cinema.playing = false;
-            }
-            let mut t = st.cinema.time;
-            if ui.add(egui::Slider::new(&mut t, 0.0..=total.max(0.01)).show_value(false)).changed() {
-                st.cinema.time = t;
-                st.cinema.playing = false;
-            }
-            ui.label(egui::RichText::new(format!("{:02}:{:05.2} / {:02}:{:05.2}", (st.cinema.time / 60.0) as i64, st.cinema.time % 60.0, (total / 60.0) as i64, total % 60.0)).monospace().size(11.5).color(p.muted));
-            ui.label(egui::RichText::new(format!("{} camadas", st.cinema.comp.layers.len())).size(11.0).color(p.faint));
-        });
-
-        let full = ui.available_rect_before_wrap();
-        let timeline_h = 178.0;
-        let body = egui::Rect::from_min_max(full.min, egui::pos2(full.max.x, (full.max.y - timeline_h).max(full.min.y + 90.0)));
-        let rail_w = 34.0;
-        let rail = egui::Rect::from_min_max(body.min, egui::pos2(body.min.x + rail_w, body.max.y));
-        let left_w = 200.0;
-        let right_w = 300.0;
-        let left = egui::Rect::from_min_max(egui::pos2(rail.max.x, body.min.y), egui::pos2(rail.max.x + left_w, body.max.y));
-        let right = egui::Rect::from_min_max(egui::pos2(body.max.x - right_w, body.min.y), body.max);
-        let centre = egui::Rect::from_min_max(egui::pos2(left.max.x + 8.0, body.min.y), egui::pos2(right.min.x - 8.0, body.max.y));
-        ui.painter().vline(rail.max.x + 3.0, body.y_range(), egui::Stroke::new(1.0_f32, p.border));
-        let mut rail_click = None;
-        ui.scope_builder(egui::UiBuilder::new().max_rect(rail), |ui| {
-            rail_click = crate::studios::chrome::tool_rail(ui, &[
-                (crate::icons::MOUSE_POINTER_2, "selecionar"),
-                (crate::icons::TYPE, "texto"),
-                (crate::icons::SQUARE, "sólido"),
-                (crate::icons::PENTAGON, "forma"),
-                (crate::icons::IMAGE, "imagem"),
-                (crate::icons::FILM, "vídeo"),
-                (crate::icons::HAND, "mão"),
-                (crate::icons::ZOOM_IN, "zoom"),
-            ], None, p);
-        });
-        if let Some(i) = rail_click {
-            match i {
-                1 => st.cinema.add_menu_layer(LayerKind::Text { text: TextSpec::default() }),
-                2 => st.cinema.add_menu_layer(LayerKind::Solid { color: [0.1, 0.1, 0.12] }),
-                3 => st.cinema.add_menu_layer(LayerKind::Shape { shape: ShapeSpec::default() }),
-                4 => {
-                    if let Some(f) = rfd::FileDialog::new().add_filter("imagens", &["png", "jpg", "jpeg", "webp", "gif"]).pick_file() {
-                        st.cinema.add_menu_layer(LayerKind::Image { path: f.to_string_lossy().into_owned() });
-                    }
-                }
-                5 => {
-                    if let Some(f) = rfd::FileDialog::new().add_filter("vídeos", &["mp4", "mov", "mkv", "webm", "m4v"]).pick_file() {
-                        st.cinema.add_menu_layer(LayerKind::Video { path: f.to_string_lossy().into_owned() });
-                    }
-                }
-                7 => st.cinema.zoom = 1.0,
-                _ => {}
-            }
-        }
-        ui.painter().vline(right.min.x - 3.0, body.y_range(), egui::Stroke::new(1.0_f32, p.border));
-
-        // layers
-        let mut select: Option<(usize, bool)> = None;
-        let mut add: Option<LayerKind> = None;
-        let mut remove = None;
-        let mut move_to = None;
-        ui.scope_builder(egui::UiBuilder::new().max_rect(left.shrink2(egui::vec2(4.0, 6.0))), |ui| {
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("projeto").font(crate::kit::medium(12.0)).color(p.text));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if crate::kit::quiet(ui, Some(crate::icons::PLUS), "nova", p).clicked() { st.cinema.rel = None; st.cinema.comp = Comp::default(); st.cinema.selected = None; }
-                });
-            });
-            egui::ScrollArea::vertical().id_salt("cinema-project").max_height(128.0).show(ui, |ui| {
-                for rel in &project_list {
-                    let name = rel.rsplit('/').next().unwrap_or(rel).trim_end_matches(".comp.json").trim_end_matches(".ecproj").trim_end_matches(".tcinema");
-                    let sel = st.cinema.rel.as_deref() == Some(rel.as_str());
-                    if crate::kit::Row::new(name).icon(crate::icons::FILM).selected(sel).show(ui, p).clicked() {
-                        open_project = Some(rel.clone());
-                    }
-                }
-            });
-            ui.separator();
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("camadas").font(crate::kit::medium(12.0)).color(p.text));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    egui::ComboBox::from_id_salt("cinema-add").width(74.0).selected_text("+ camada").show_ui(ui, |ui| {
-                        if ui.selectable_label(false, "texto").clicked() { add = Some(LayerKind::Text { text: TextSpec::default() }); }
-                        if ui.selectable_label(false, "sólido").clicked() { add = Some(LayerKind::Solid { color: [0.1, 0.1, 0.12] }); }
-                        if ui.selectable_label(false, "forma").clicked() { add = Some(LayerKind::Shape { shape: ShapeSpec::default() }); }
-                        if ui.selectable_label(false, "imagem…").clicked() {
-                            if let Some(f) = rfd::FileDialog::new().add_filter("imagens", &["png", "jpg", "jpeg", "webp", "gif"]).pick_file() {
-                                add = Some(LayerKind::Image { path: f.to_string_lossy().into_owned() });
-                            }
-                        }
-                        if ui.selectable_label(false, "vídeo…").clicked() {
-                            if let Some(f) = rfd::FileDialog::new().add_filter("vídeos", &["mp4", "mov", "mkv", "webm", "m4v"]).pick_file() {
-                                add = Some(LayerKind::Video { path: f.to_string_lossy().into_owned() });
-                            }
-                        }
-                    });
-                });
-            });
-            let mut toggles: Vec<usize> = Vec::new();
-            egui::ScrollArea::vertical().id_salt("cinema-layers").auto_shrink([false, false]).show(ui, |ui| {
-                let n = st.cinema.comp.layers.len();
-                for i in (0..n).rev() {
-                    let l = &st.cinema.comp.layers[i];
-                    let sel = st.cinema.multi.contains(&l.id);
-                    let kind = l.kind.as_ref().map(LayerKind::label).unwrap_or("?");
-                    let (rect, r) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 24.0), egui::Sense::click());
-                    if !ui.is_rect_visible(rect) { continue; }
-                    if sel {
-                        ui.painter().rect_filled(rect, 3.0, p.accent_soft);
-                        ui.painter().rect_filled(egui::Rect::from_min_size(rect.min, egui::vec2(2.0, rect.height())), 1.0, p.accent_strong);
-                    } else if r.hovered() {
-                        ui.painter().rect_filled(rect, 3.0, p.bg_hover);
-                    }
-                    let eye = egui::Rect::from_center_size(egui::pos2(rect.right() - 11.0, rect.center().y), egui::vec2(20.0, 20.0));
-                    let er = ui.interact(eye, egui::Id::new(("cinema-eye", l.id)), egui::Sense::click());
-                    ui.painter().text(eye.center(), egui::Align2::CENTER_CENTER, if l.enabled { crate::icons::EYE } else { crate::icons::EYE_OFF }, crate::kit::icon_font(11.0), if l.enabled { p.muted } else { p.faint });
-                    if er.clicked() { toggles.push(i); }
-                    ui.painter().text(egui::pos2(rect.left() + 8.0, rect.center().y), egui::Align2::LEFT_CENTER, &l.name, egui::FontId::proportional(11.0), if l.enabled { p.text } else { p.faint });
-                    ui.painter().text(egui::pos2(rect.right() - 24.0, rect.center().y), egui::Align2::RIGHT_CENTER, kind, egui::FontId::proportional(9.0), p.faint);
-                    if r.clicked() {
-                        let mods = ui.input(|i| i.modifiers);
-                        select = Some((i, mods.command || mods.shift));
-                    }
-                    if r.double_clicked() { st.cinema.time = l.start; }
-                }
-            });
-            if !toggles.is_empty() {
-                for i in toggles {
-                    if let Some(l) = st.cinema.comp.layers.get_mut(i) { l.enabled = !l.enabled; }
-                }
-                st.cinema.bump();
-            }
-            ui.separator();
-            if let Some(i) = st.cinema.selected {
-                ui.horizontal(|ui| {
-                    if crate::kit::quiet(ui, Some(crate::icons::ARROW_UP), "subir", p).clicked() && i + 1 < st.cinema.comp.layers.len() {
-                        move_to = Some((i, i + 1));
-                    }
-                    if crate::kit::quiet(ui, Some(crate::icons::ARROW_DOWN), "descer", p).clicked() && i > 0 {
-                        move_to = Some((i, i - 1));
-                    }
-                    if crate::kit::quiet(ui, Some(crate::icons::TRASH_2), "apagar", p).clicked() {
-                        remove = Some(i);
-                    }
-                });
-            }
-        });
-        if let Some((i, add_to_selection)) = select {
-            st.cinema.selected = Some(i);
-            if let Some(l) = st.cinema.comp.layers.get(i) {
-                let id = l.id;
-                if add_to_selection {
-                    if let Some(pos) = st.cinema.multi.iter().position(|x| *x == id) {
-                        if st.cinema.multi.len() > 1 {
-                            st.cinema.multi.remove(pos);
-                        }
-                    } else {
-                        st.cinema.multi.push(id);
-                    }
+        let left = if let Some(e) = &st.cinema.error {
+            format!("erro · {e}")
+        } else if let Some(s) = &st.cinema.status {
+            s.clone()
+        } else if st.cinema.rel.is_some() {
+            format!(
+                "{} · {}",
+                st.cinema.comp.name,
+                if st.cinema.dirty {
+                    "não salvo"
                 } else {
-                    st.cinema.multi = vec![id];
+                    "salvo"
                 }
-            }
-        }
-        if let Some(k) = add {
-            let i = st.cinema.comp.add(k);
-            if let Some(l) = st.cinema.comp.layers.get_mut(i) {
-                l.transform.position = Animated::new([st.cinema.comp.width as f32 / 2.0, st.cinema.comp.height as f32 / 2.0]);
-                l.name = format!("{} {}", l.kind.as_ref().map(LayerKind::label).unwrap_or("camada"), i + 1);
-            }
-            st.cinema.selected = Some(i);
-            st.cinema.multi = st.cinema.comp.layers.get(i).map(|l| vec![l.id]).unwrap_or_default();
-            st.cinema.bump();
-        }
-        if let Some((a, b)) = move_to {
-            st.cinema.comp.layers.swap(a, b);
-            st.cinema.selected = Some(b);
-            st.cinema.bump();
-        }
-        if let Some(i) = remove {
-            if i < st.cinema.comp.layers.len() {
-                let id = st.cinema.comp.layers[i].id;
-                st.cinema.comp.layers.remove(i);
-                st.cinema.multi.retain(|x| *x != id);
-                st.cinema.selected = if st.cinema.comp.layers.is_empty() { None } else { Some(i.min(st.cinema.comp.layers.len() - 1)) };
-                st.cinema.sync_multi();
-                st.cinema.bump();
-            }
-        }
-
-        // viewer: a quiet viewer bar, the picture, the safe guides
-        let vbar = egui::Rect::from_min_max(centre.min, egui::pos2(centre.max.x, centre.min.y + 22.0));
-        let picture = egui::Rect::from_min_max(egui::pos2(centre.min.x, vbar.max.y + 2.0), centre.max);
-        ui.scope_builder(egui::UiBuilder::new().max_rect(vbar.shrink2(egui::vec2(2.0, 2.0))), |ui| {
-            ui.horizontal(|ui| {
-                if crate::kit::icon_button_sized(ui, crate::icons::MINUS, "diminuir", false, p, 20.0, 11.0).clicked() {
-                    st.cinema.zoom = (st.cinema.zoom / 1.25).clamp(0.1, 6.0);
-                }
-                let ratio = st.cinema.comp.width as f32 / st.cinema.comp.height.max(1) as f32;
-                let mut w = centre.width().min(centre.height() * ratio);
-                let mut h = w / ratio;
-                if h > centre.height() { h = centre.height(); w = h * ratio; }
-                let pct = (w * st.cinema.zoom / st.cinema.comp.width.max(1) as f32 * 100.0).round();
-                ui.label(egui::RichText::new(format!("{pct:.0}%")).monospace().size(10.0).color(p.muted));
-                if crate::kit::icon_button_sized(ui, crate::icons::PLUS, "aumentar", false, p, 20.0, 11.0).clicked() {
-                    st.cinema.zoom = (st.cinema.zoom * 1.25).clamp(0.1, 6.0);
-                }
-                if crate::kit::quiet(ui, Some(crate::icons::MAXIMIZE), "ajustar", p).clicked() {
-                    st.cinema.zoom = 1.0;
-                }
-                if crate::kit::chip(ui, Some(crate::icons::FRAME), "seguro", st.cinema.safe, p).clicked() {
-                    st.cinema.safe = !st.cinema.safe;
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(egui::RichText::new(format!("{}×{}", st.cinema.comp.width, st.cinema.comp.height)).monospace().size(9.5).color(p.faint));
-                });
-            });
-        });
-        ui.painter().hline(vbar.x_range(), vbar.bottom(), egui::Stroke::new(1.0_f32, p.border));
-        ui.scope_builder(egui::UiBuilder::new().max_rect(picture), |ui| {
-            let avail = ui.available_size();
-            let ratio = st.cinema.comp.width as f32 / st.cinema.comp.height.max(1) as f32;
-            let mut w = avail.x.min(avail.y * ratio);
-            let mut h = w / ratio;
-            if h > avail.y { h = avail.y; w = h * ratio; }
-            let (rect, _) = ui.allocate_exact_size(egui::vec2(avail.x, avail.y.max(10.0)), egui::Sense::hover());
-            let z = st.cinema.zoom.clamp(0.1, 6.0);
-            let r = egui::Rect::from_center_size(rect.center(), egui::vec2(w * z, h * z));
-            let painter = ui.painter().with_clip_rect(rect);
-            painter.rect_filled(r.expand(3.0), 5.0, p.bg_secondary);
-            painter.rect_filled(r, 2.0, egui::Color32::from_rgb(0x0e, 0x0e, 0x12));
-            painter.rect_stroke(r, 1.0, egui::Stroke::new(1.0_f32, p.border_strong), egui::StrokeKind::Inside);
-            if let Some((_, _, tex)) = &st.cinema.preview {
-                let k = (r.width() / tex.size_vec2().x).min(r.height() / tex.size_vec2().y);
-                let dst = egui::Rect::from_center_size(r.center(), tex.size_vec2() * k);
-                painter.add(egui::epaint::RectShape::filled(dst, 0.0, egui::Color32::WHITE).with_texture(tex.id(), egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0))));
-            } else {
-                painter.text(r.center(), egui::Align2::CENTER_CENTER, "sem quadro", egui::FontId::proportional(12.0), p.faint);
-            }
-            if st.cinema.safe {
-                let action = egui::Rect::from_center_size(r.center(), r.size() * 0.9);
-                let title = egui::Rect::from_center_size(r.center(), r.size() * 0.8);
-                painter.rect_stroke(action, 0.0, egui::Stroke::new(0.8_f32, p.accent_soft), egui::StrokeKind::Inside);
-                painter.rect_stroke(title, 0.0, egui::Stroke::new(0.7_f32, p.faint), egui::StrokeKind::Inside);
-            }
-        });
-
-        // properties
-        let mut changed = false;
-        // The tool dock of EDITKIT, as four tabs on the inspector.
-        let tabs_h = 26.0;
-        let tabbar = egui::Rect::from_min_max(right.min, egui::pos2(right.max.x, right.min.y + tabs_h));
-        ui.scope_builder(egui::UiBuilder::new().max_rect(tabbar.shrink2(egui::vec2(4.0, 1.0))), |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 1.0;
-                for tab in Tab::ALL {
-                    if crate::kit::chip(ui, None, tab.label(), st.cinema.tab == tab, p).clicked() {
-                        st.cinema.tab = tab;
-                    }
-                }
-            });
-        });
-        let right_body = egui::Rect::from_min_max(egui::pos2(right.min.x, tabbar.max.y + 2.0), right.max);
-        if st.cinema.tab == Tab::Layer {
-        ui.scope_builder(egui::UiBuilder::new().max_rect(right_body.shrink2(egui::vec2(4.0, 6.0))), |ui| {
-            egui::ScrollArea::vertical().id_salt("cinema-props").auto_shrink([false, false]).show(ui, |ui| {
-                let Some(i) = st.cinema.selected else {
-                    ui.label(egui::RichText::new("escolha uma camada").size(11.5).color(p.faint));
-                    return;
-                };
-                let Some(mut layer) = st.cinema.comp.layers.get(i).cloned() else { return };
-                let local = st.cinema.time - layer.start;
-                ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("camada").font(crate::kit::medium(12.0)).color(p.text));
-                    if crate::kit::quiet(ui, Some(crate::icons::EYE), if layer.enabled { "visível" } else { "oculta" }, p).clicked() {
-                        layer.enabled = !layer.enabled;
-                        changed = true;
-                    }
-                });
-                if ui.add(egui::TextEdit::singleline(&mut layer.name).desired_width(f32::INFINITY)).changed() { changed = true; }
-                egui::ComboBox::from_id_salt("cinema-blend").width(180.0).selected_text(format!("{:?}", layer.blend)).show_ui(ui, |ui| {
-                    for b in [Blend::Normal, Blend::Add, Blend::Screen, Blend::Multiply, Blend::Overlay] {
-                        if ui.selectable_label(layer.blend == b, format!("{b:?}")).clicked() { layer.blend = b; changed = true; }
-                    }
-                });
-                ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("entra").size(10.5).color(p.faint));
-                    if ui.add(egui::DragValue::new(&mut layer.start).speed(0.02).suffix(" s")).changed() { changed = true; }
-                    ui.label(egui::RichText::new("sai").size(10.5).color(p.faint));
-                    if ui.add(egui::DragValue::new(&mut layer.out_point).speed(0.02).suffix(" s")).changed() { changed = true; }
-                });
-                ui.add_space(4.0);
-                if prop_f32(ui, "opacidade", &mut layer.opacity, local, p, 0.5) { changed = true; }
-                if prop_vec2(ui, "posição", &mut layer.transform.position, local, p) { changed = true; }
-                if prop_vec2(ui, "escala", &mut layer.transform.scale, local, p) { changed = true; }
-                if prop_f32(ui, "rotação", &mut layer.transform.rotation, local, p, 0.2) { changed = true; }
-                ui.add_space(4.0);
-                match layer.kind.as_mut() {
-                    Some(LayerKind::Text { text }) => {
-                        crate::kit::section(ui, "texto", p);
-                        if ui.add(egui::TextEdit::multiline(&mut text.text).desired_rows(2).desired_width(f32::INFINITY)).changed() { changed = true; }
-                        ui.horizontal(|ui| {
-                            ui.label(egui::RichText::new("corpo").size(10.5).color(p.faint));
-                            if ui.add(egui::DragValue::new(&mut text.size).range(4.0..=600.0).suffix(" px")).changed() { changed = true; }
-                            egui::ComboBox::from_id_salt("cinema-font").width(90.0).selected_text(format!("{:?}", text.font)).show_ui(ui, |ui| {
-                                for f in [FontFace::Regular, FontFace::Medium, FontFace::Bold, FontFace::Italic] {
-                                    if ui.selectable_label(text.font == f, format!("{f:?}")).clicked() { text.font = f; changed = true; }
-                                }
-                            });
-                        });
-                        if color_edit(ui, &mut text.fill) { changed = true; }
-                    }
-                    Some(LayerKind::Solid { color }) => {
-                        crate::kit::section(ui, "sólido", p);
-                        let mut c = [color[0], color[1], color[2], 1.0];
-                        if color_edit(ui, &mut c) { *color = [c[0], c[1], c[2]]; changed = true; }
-                    }
-                    Some(LayerKind::Shape { shape }) => {
-                        crate::kit::section(ui, "forma", p);
-                        let current = match shape.kind { ShapeKind::Rect { .. } => "retângulo", ShapeKind::Ellipse { .. } => "elipse", ShapeKind::Polygon { .. } => "polígono", ShapeKind::Star { .. } => "estrela" };
-                        egui::ComboBox::from_id_salt("cinema-shape").width(150.0).selected_text(current).show_ui(ui, |ui| {
-                            if ui.selectable_label(current == "retângulo", "retângulo").clicked() { shape.kind = ShapeKind::Rect { w: 400.0, h: 200.0, round: 0.0 }; changed = true; }
-                            if ui.selectable_label(current == "elipse", "elipse").clicked() { shape.kind = ShapeKind::Ellipse { w: 300.0, h: 300.0 }; changed = true; }
-                            if ui.selectable_label(current == "estrela", "estrela").clicked() { shape.kind = ShapeKind::Star { points: 5, outer: 200.0, inner: 90.0 }; changed = true; }
-                        });
-                        match &mut shape.kind {
-                            ShapeKind::Rect { w, h, .. } => {
-                                if ui.add(egui::DragValue::new(w).range(1.0..=8000.0).prefix("w ")).changed() { changed = true; }
-                                if ui.add(egui::DragValue::new(h).range(1.0..=8000.0).prefix("h ")).changed() { changed = true; }
-                            }
-                            ShapeKind::Ellipse { w, h } => {
-                                if ui.add(egui::DragValue::new(w).range(1.0..=8000.0).prefix("w ")).changed() { changed = true; }
-                                if ui.add(egui::DragValue::new(h).range(1.0..=8000.0).prefix("h ")).changed() { changed = true; }
-                            }
-                            ShapeKind::Star { outer, inner, .. } => {
-                                if ui.add(egui::DragValue::new(outer).range(1.0..=4000.0).prefix("raio ")).changed() { changed = true; }
-                                if ui.add(egui::DragValue::new(inner).range(0.1..=4000.0).prefix("interno ")).changed() { changed = true; }
-                            }
-                            _ => {}
-                        }
-                        if color_edit(ui, &mut shape.fill) { changed = true; }
-                    }
-                    Some(LayerKind::Image { path }) | Some(LayerKind::Video { path }) | Some(LayerKind::Audio { path }) => {
-                        crate::kit::section(ui, "arquivo", p);
-                        ui.label(egui::RichText::new(path.as_str()).size(10.5).color(p.faint));
-                        if ui.add(egui::TextEdit::singleline(path).desired_width(f32::INFINITY)).changed() { changed = true; }
-                    }
-                    None => {}
-                }
-                crate::kit::section(ui, "efeitos", p);
-                ui.horizontal_wrapped(|ui| {
-                    if crate::kit::quiet(ui, Some(crate::icons::PLUS), "blur", p).clicked() { layer.effects.push(Effect::Blur { radius: 8.0 }); changed = true; }
-                    if crate::kit::quiet(ui, Some(crate::icons::PLUS), "glow", p).clicked() { layer.effects.push(Effect::Glow { radius: 20.0, intensity: 0.8, color: [1.0, 1.0, 1.0, 1.0] }); changed = true; }
-                    if crate::kit::quiet(ui, Some(crate::icons::PLUS), "sombra", p).clicked() { layer.effects.push(Effect::Shadow { radius: 12.0, dx: 8.0, dy: 10.0, color: [0.0, 0.0, 0.0, 0.7] }); changed = true; }
-                    if crate::kit::quiet(ui, Some(crate::icons::SUN), "rim light", p).clicked() { layer.effects.push(Effect::RimLight { settings: techne_core::sprite_light::Settings::default() }); changed = true; }
-                    if crate::kit::quiet(ui, Some(crate::icons::FILTER), "retícula", p).clicked() {
-                        layer.effects.push(Effect::Halftone { settings: techne_core::halftone::Halftone::default() });
-                        changed = true;
-                    }
-                    if crate::kit::quiet(ui, Some(crate::icons::FILTER), "bordas rasgadas", p).clicked() {
-                        // the torn edge should keep the ink and paper of a
-                        // halftone already on the layer, so it roughens the print
-                        // instead of recolouring it
-                        let mut torn = techne_core::halftone::TornEdges::default();
-                        if let Some((ink, paper)) = layer.effects.iter().find_map(|e| match e {
-                            Effect::Halftone { settings } => Some((settings.ink, settings.paper)),
-                            _ => None,
-                        }) {
-                            torn.ink = ink;
-                            torn.paper = paper;
-                        }
-                        layer.effects.push(Effect::TornEdges { settings: torn });
-                        changed = true;
-                    }
-                });
-
-                let mut del = None;
-                for (ei, e) in layer.effects.iter_mut().enumerate() {
-                    ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new(e.label()).size(11.0).color(p.muted));
-                        match e {
-                            Effect::Blur { radius } => { if ui.add(egui::DragValue::new(radius).range(0.0..=80.0).suffix(" px")).changed() { changed = true; } }
-                            Effect::Glow { radius, intensity, .. } => {
-                                if ui.add(egui::DragValue::new(radius).range(0.0..=80.0).suffix(" px")).changed() { changed = true; }
-                                if ui.add(egui::DragValue::new(intensity).range(0.0..=3.0).speed(0.02)).changed() { changed = true; }
-                            }
-                            Effect::Shadow { radius, dx, dy, .. } => {
-                                if ui.add(egui::DragValue::new(radius).range(0.0..=80.0).suffix(" px")).changed() { changed = true; }
-                                if ui.add(egui::DragValue::new(dx).range(-200.0..=200.0).prefix("x ")).changed() { changed = true; }
-                                if ui.add(egui::DragValue::new(dy).range(-200.0..=200.0).prefix("y ")).changed() { changed = true; }
-                            }
-                            Effect::RimLight { settings } => {
-                                ui.label(egui::RichText::new(format!("{:.0}° / {:.0}°", settings.angle, settings.elevation)).size(9.5).color(p.faint));
-                                if ui.add(egui::DragValue::new(&mut settings.angle).range(0.0..=360.0).suffix("°")).changed() { changed = true; }
-                                if ui.add(egui::DragValue::new(&mut settings.elevation).range(-90.0..=90.0).suffix("°")).changed() { changed = true; }
-                                if ui.add(egui::DragValue::new(&mut settings.rim_width).range(1.0..=80.0).prefix("w ").suffix(" px")).changed() { changed = true; }
-                                if ui.add(egui::DragValue::new(&mut settings.intensity).range(0.0..=3.0).speed(0.02)).changed() { changed = true; }
-                                let mut c = settings.rim_color;
-                                if color_edit(ui, &mut c) { settings.rim_color = c; changed = true; }
-                                if ui.checkbox(&mut settings.flip_green, "normal DirectX").on_hover_text("Verde para baixo, como nos normal maps DirectX").changed() { changed = true; }
-                                if ui.checkbox(&mut settings.flip, "inverter lado").changed() { changed = true; }
-                                if ui.checkbox(&mut settings.shadow, "sombra").changed() { changed = true; }
-                            }
-                            Effect::Halftone { settings } => {
-                                if ui.add(egui::DragValue::new(&mut settings.size).range(1.0..=80.0).prefix("tam ")).changed() { changed = true; }
-                                if ui.add(egui::DragValue::new(&mut settings.contrast).range(0.0..=100.0).prefix("cont ")).changed() { changed = true; }
-                            }
-                            Effect::TornEdges { .. } => {}
-                        }
-                        if crate::kit::quiet(ui, Some(crate::icons::X), "tirar", p).clicked() { del = Some(ei); }
-                    });
-                    // the two print filters carry their ink and paper below the
-                    // numbers, so the row above stays readable
-                    match e {
-                        Effect::Halftone { settings } => {
-                            ui.horizontal_wrapped(|ui| {
-                                egui::ComboBox::from_id_salt(("cinema-pattern", ei)).width(78.0).selected_text(settings.pattern.label()).show_ui(ui, |ui| {
-                                    for pattern in techne_core::halftone::Pattern::ALL {
-                                        if ui.selectable_label(settings.pattern == pattern, pattern.label()).clicked() {
-                                            settings.pattern = pattern;
-                                            changed = true;
-                                        }
-                                    }
-                                });
-                                let mut ink = settings.ink;
-                                if color_edit(ui, &mut ink) { settings.ink = ink; changed = true; }
-                                let mut paper = settings.paper;
-                                if color_edit(ui, &mut paper) { settings.paper = paper; changed = true; }
-                                ui.label(egui::RichText::new("tinta / papel").size(9.5).color(p.faint));
-                            });
-                        }
-                        Effect::TornEdges { settings } => {
-                            ui.horizontal(|ui| {
-                                if ui.add(egui::DragValue::new(&mut settings.balance).range(0.0..=100.0).prefix("bal ").speed(0.5)).changed() { changed = true; }
-                                if ui.add(egui::DragValue::new(&mut settings.smoothness).range(0.0..=50.0).prefix("suav ").speed(0.3)).changed() { changed = true; }
-                                if ui.add(egui::DragValue::new(&mut settings.contrast).range(0.0..=50.0).prefix("cont ").speed(0.3)).changed() { changed = true; }
-                            });
-                            ui.horizontal(|ui| {
-                                ui.label(egui::RichText::new("cores").size(10.0).color(p.faint));
-                                let mut ink = settings.ink;
-                                if color_edit(ui, &mut ink) { settings.ink = ink; changed = true; }
-                                let mut paper = settings.paper;
-                                if color_edit(ui, &mut paper) { settings.paper = paper; changed = true; }
-                                ui.label(egui::RichText::new("tinta / papel").size(9.5).color(p.faint));
-                            });
-                        }
-                        _ => {}
-                    }
-                }
-                if let Some(i) = del { layer.effects.remove(i); changed = true; }
-                if changed {
-                    st.cinema.comp.layers[i] = layer;
-                }
-            });
-        });
+            )
         } else {
-            ui.scope_builder(egui::UiBuilder::new().max_rect(right_body.shrink2(egui::vec2(4.0, 6.0))), |ui| {
-                egui::ScrollArea::vertical().id_salt("cinema-tool").auto_shrink([false, false]).show(ui, |ui| {
-                    let root = self.vault.as_ref().map(|v| v.root.clone()).unwrap_or_default();
-                    changed |= match st.cinema.tab {
-                        Tab::Curve => ease_panel(ui, &mut st.cinema, p),
-                        Tab::Align => align_panel(ui, &mut st.cinema, &root, p),
-                        Tab::Quick => quick_panel(ui, &mut st.cinema, p),
-                        Tab::Light => {
-                            let apply = st.cinema.light.ui(ui, p, &root, crate::studios::light::Purpose::Motion);
-                            if apply {
-                                if let Some(i) = st.cinema.selected {
-                                    let settings = st.cinema.light.settings.clone();
-                                    if let Some(layer) = st.cinema.comp.layers.get_mut(i) {
-                                        if let Some(Effect::RimLight { settings: s }) = layer.effects.iter_mut().find(|e| matches!(e, Effect::RimLight { .. })) {
-                                            *s = settings;
-                                        } else {
-                                            layer.effects.push(Effect::RimLight { settings });
-                                        }
-                                        st.cinema.light.status = "luz aplicada à camada".into();
-                                        changed = true;
-                                    }
-                                } else {
-                                    st.cinema.light.status = "escolha uma camada antes de aplicar".into();
-                                }
-                            }
-                            false
-                        }
-                        Tab::Layer => false,
-                    };
-                });
+            "nenhuma composição".into()
+        };
+        let right = "espaço · play   ←/→ · frame   i/o · in/out   ⌘D · duplicar   s · salvar";
+
+        let mut top = TopAction::default();
+        egui::Panel::top(ui.id().with("cinema-top"))
+            .exact_size(36.0)
+            .show_separator_line(true)
+            .frame(bar_frame(p))
+            .show_inside(ui, |ui| {
+                top = st.cinema.top_bar(ui, p);
             });
-        }
+        egui::Panel::bottom(ui.id().with("cinema-status"))
+            .exact_size(22.0)
+            .show_separator_line(false)
+            .frame(egui::Frame::new().fill(p.bg_secondary))
+            .show_inside(ui, |ui| {
+                crate::studios::chrome::status_bar(ui, &left, right, p);
+            });
+        let mut export = false;
+        egui::Panel::bottom(ui.id().with("cinema-bottom"))
+            .resizable(true)
+            .default_size(238.0)
+            .min_size(150.0)
+            .show_separator_line(true)
+            .frame(panel_frame(p))
+            .show_inside(ui, |ui| {
+                export = st.cinema.bottom_panel(ui, p);
+            });
+        let mut open_project = None;
+        egui::Panel::left(ui.id().with("cinema-project"))
+            .resizable(true)
+            .default_size(268.0)
+            .min_size(190.0)
+            .show_separator_line(true)
+            .frame(panel_frame(p))
+            .show_inside(ui, |ui| {
+                open_project = st.cinema.project_panel(ui, p);
+            });
+        let mut changed = false;
+        egui::Panel::right(ui.id().with("cinema-right"))
+            .resizable(true)
+            .default_size(324.0)
+            .min_size(250.0)
+            .show_separator_line(true)
+            .frame(panel_frame(p))
+            .show_inside(ui, |ui| {
+                changed |= st.cinema.right_panel(ui, &root, p);
+            });
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(p.bg))
+            .show_inside(ui, |ui| {
+                st.cinema.viewer_panel(ui, &root, p);
+            });
+
         if changed {
             st.cinema.bump();
         }
+        if let Some(rel) = open_project {
+            st.cinema.open(&root, &rel);
+        }
+        if let Some(kind) = top.add {
+            st.cinema.add_menu_layer(kind);
+        }
+        if let Some(effect) = top.effect {
+            st.cinema.apply_effect(effect);
+        }
+        if top.duplicate {
+            st.cinema.duplicate_layer();
+        }
+        if top.delete {
+            st.cinema.delete_selected();
+        }
+        if let Some(tab) = top.motion_tab {
+            st.cinema.tab = tab;
+            st.cinema.right_tab = RightTab::Properties;
+        }
+        if let Some(edge) = top.align {
+            st.cinema.align(edge, &root);
+        }
+        if top.match_size {
+            st.cinema.match_size(&root);
+        }
+        if top.flip_h {
+            st.cinema.flip(true);
+        }
+        if let Some(z) = top.zoom {
+            st.cinema.zoom = z;
+            st.cinema.pan = Vec2::ZERO;
+        }
+        if top.new_comp {
+            st.cinema.new_comp();
+        }
+        if top.save {
+            st.cinema.save(&root);
+            st.cinema.status = Some("composição salva.".into());
+        }
+        if top.save_native {
+            st.cinema.save_native(&root);
+        }
+        if top.open_native {
+            st.cinema.open_native(&root);
+        }
+        if top.import_ecproj {
+            st.cinema.import_ecproj();
+        }
+        if top.export_ecproj {
+            st.cinema.export_ecproj(&root);
+        }
+        if top.export {
+            export = true;
+        }
+        if export {
+            st.cinema.request_export(&root);
+        }
 
-        // timeline
-        let tl = egui::Rect::from_min_max(egui::pos2(full.min.x, body.max.y + 4.0), full.max);
-        ui.painter().hline(tl.x_range(), tl.top(), egui::Stroke::new(1.0_f32, p.border));
-        let mut key_pick: Option<(u64, Prop, usize, f64)> = None;
-        ui.scope_builder(egui::UiBuilder::new().max_rect(tl.shrink2(egui::vec2(6.0, 4.0))), |ui| {
-            let ruler_h = 18.0;
-            let (ruler, rresp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), ruler_h), egui::Sense::click_and_drag());
-            let total = st.cinema.comp.duration.max(0.1);
-            let name_w = 148.0;
-            let split = ruler.left() + name_w;
-            let tape = egui::Rect::from_min_max(egui::pos2(split, ruler.top()), ruler.max);
-            let x_of = |t: f64, r: egui::Rect| r.left() + (t / total).clamp(0.0, 1.0) as f32 * r.width();
-            ui.painter().rect_filled(ruler, 0.0, p.bg_secondary);
-            ui.painter().vline(split, ruler.y_range(), egui::Stroke::new(0.8_f32, p.border));
-            ui.painter().text(egui::pos2(ruler.left() + 6.0, ruler.center().y), egui::Align2::LEFT_CENTER, "CAMADAS", egui::FontId::proportional(8.0), p.faint);
-            let step = if total <= 5.0 { 0.5 } else if total <= 30.0 { 1.0 } else { 5.0 };
-            let mut t = 0.0;
-            while t <= total + 0.001 {
-                let x = x_of(t, tape);
-                ui.painter().vline(x, ruler.y_range(), egui::Stroke::new(0.6_f32, p.border));
-                ui.painter().text(egui::pos2(x + 3.0, ruler.top() + 2.0), egui::Align2::LEFT_TOP, format!("{t:.1}s"), egui::FontId::proportional(9.0), p.faint);
-                t += step;
+        let downloaded = st.cinema.downloads.ui(ui.ctx(), &root, p);
+        if !downloaded.is_empty() {
+            if let Some(v) = self.vault.as_mut() {
+                v.rescan();
             }
-            if let Some(pos) = rresp.interact_pointer_pos() {
-                if (rresp.clicked() || rresp.dragged()) && pos.x >= split {
-                    let mut t = (((pos.x - split) / tape.width()).clamp(0.0, 1.0) as f64 * total).min(total);
-                    if st.cinema.snap_beats {
-                        let reach = 10.0 / tape.width().max(1.0) as f64 * total;
-                        if let Some(m) = st.cinema.comp.markers.iter().copied().filter(|m| (m - t).abs() <= reach).min_by(|a, b| (a - t).abs().partial_cmp(&(b - t).abs()).unwrap_or(std::cmp::Ordering::Equal)) {
-                            t = m;
-                        }
-                    }
-                    st.cinema.time = t;
-                    st.cinema.playing = false;
-                }
-            }
-            for m in &st.cinema.comp.markers {
-                if *m >= 0.0 && *m <= total {
-                    let x = x_of(*m, tape);
-                    ui.painter().vline(x, ruler.y_range(), egui::Stroke::new(0.7_f32, p.border_strong));
-                    ui.painter().rect_filled(egui::Rect::from_center_size(egui::pos2(x, ruler.bottom() - 2.0), egui::vec2(3.0, 4.0)), 1.0, p.accent_soft);
-                }
-            }
-            let play_x = x_of(st.cinema.time, tape);
-            ui.painter().vline(play_x, ruler.y_range(), egui::Stroke::new(1.2_f32, p.accent_strong));
-            let top = egui::pos2(play_x, ruler.top() + 1.0);
-            ui.painter().add(egui::epaint::PathShape::convex_polygon(vec![top, top + egui::vec2(4.5, 6.0), top + egui::vec2(-4.5, 6.0)], p.accent_strong, egui::Stroke::NONE));
-            let rows = egui::Rect::from_min_max(egui::pos2(tl.left() + 6.0, ruler.bottom() + 2.0), egui::pos2(tl.right() - 6.0, tl.bottom() - 4.0));
-            ui.painter().rect_filled(rows, 0.0, p.bg);
-            let row_h = 22.0;
-            let n = st.cinema.comp.layers.len();
-            for i in (0..n).rev() {
-                let y = rows.top() + (n - 1 - i) as f32 * row_h;
-                if y + row_h > rows.bottom() { break; }
-                let l = &st.cinema.comp.layers[i];
-                let sel = st.cinema.multi.contains(&l.id);
-                let rr = egui::Rect::from_min_max(egui::pos2(rows.left(), y), egui::pos2(rows.right(), y + row_h - 2.0));
-                if ui.interact(rr, egui::Id::new(("cinema-row", l.id)), egui::Sense::click()).clicked() {
-                    st.cinema.selected = Some(i);
-                    st.cinema.multi = vec![l.id];
-                }
-                ui.painter().rect_filled(rr, 2.0, if sel { p.bg_hover } else { p.bg_secondary });
-                ui.painter().text(egui::pos2(rr.left() + 7.0, rr.center().y), egui::Align2::LEFT_CENTER, &l.name, egui::FontId::proportional(9.5), if sel { p.text } else { p.muted });
-                let bar = egui::Rect::from_min_max(egui::pos2(split + 4.0, rr.top() + 2.0), egui::pos2(rr.right() - 4.0, rr.bottom() - 2.0));
-                ui.painter().rect_filled(bar, 2.0, p.bg_secondary);
-                let a = x_of(l.start, bar);
-                let b = x_of(l.end(st.cinema.comp.duration), bar);
-                let clip = egui::Rect::from_min_max(egui::pos2(a, bar.top()), egui::pos2(b.max(a + 2.0), bar.bottom()));
-                ui.painter().rect_filled(clip, 2.0, if sel { p.accent_soft } else { p.bg_active });
-                if sel {
-                    ui.painter().rect_stroke(clip, 2.0, egui::Stroke::new(1.0_f32, p.accent_strong), egui::StrokeKind::Inside);
-                }
-                for k in st.cinema.keys(i) {
-                    let x = x_of(l.start + k, bar);
-                    let c = egui::pos2(x, bar.center().y);
-                    let here = st.cinema.keysel.is_some_and(|s| s.layer == l.id && s.prop.time(l, s.index).is_some_and(|t| (t - k).abs() < 1e-6));
-                    let color = if here { p.accent_strong } else if sel { p.text } else { p.muted };
-                    ui.painter().add(egui::epaint::PathShape::convex_polygon(vec![c + egui::vec2(0.0, -3.5), c + egui::vec2(3.5, 0.0), c + egui::vec2(0.0, 3.5), c + egui::vec2(-3.5, 0.0)], color, egui::Stroke::NONE));
-                    if here {
-                        ui.painter().circle_stroke(c, 5.5, egui::Stroke::new(0.9_f32, p.accent_soft));
-                    }
-                    let hit = egui::Rect::from_center_size(c, egui::vec2(11.0, 11.0));
-                    if ui.interact(hit, egui::Id::new(("cinema-key", l.id, (k * 1000.0).round() as i64)), egui::Sense::click()).clicked() {
-                        for prop in Prop::ALL {
-                            if let Some(ki) = (0..prop.len_of(l)).find(|ki| prop.time(l, *ki).is_some_and(|t| (t - k).abs() < 1e-6)) {
-                                key_pick = Some((l.id, prop, ki, k));
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-            let bars = egui::Rect::from_min_max(egui::pos2(split + 4.0, rows.top()), egui::pos2(rows.right() - 4.0, rows.bottom()));
-            for m in &st.cinema.comp.markers {
-                if *m >= 0.0 && *m <= total {
-                    let x = x_of(*m, bars);
-                    ui.painter().vline(x, rows.y_range(), egui::Stroke::new(0.5_f32, p.border));
-                }
-            }
-            let x = x_of(st.cinema.time, bars);
-            ui.painter().vline(x, ruler.union(rows).y_range(), egui::Stroke::new(1.2_f32, p.accent_strong));
-        });
-        if let Some((layer_id, prop, index, local)) = key_pick {
-            if let Some(i) = st.cinema.comp.layers.iter().position(|l| l.id == layer_id) {
-                st.cinema.selected = Some(i);
-                st.cinema.multi = vec![layer_id];
-                st.cinema.keysel = Some(KeySel { layer: layer_id, prop, index });
-                st.cinema.time = (st.cinema.comp.layers[i].start + local).clamp(0.0, st.cinema.comp.duration);
-                st.cinema.tab = Tab::Curve;
-            }
+            st.cinema.refresh(&root);
+            let inside = downloaded
+                .iter()
+                .any(|path| path.strip_prefix(&root).is_ok());
+            st.cinema.status = Some(if inside {
+                "vídeo baixado e posto na mídia do cofre.".into()
+            } else {
+                "vídeo baixado para a pasta escolhida.".into()
+            });
         }
         true
     }
@@ -2249,7 +5761,16 @@ mod tests {
         let mut c = Cinema::default();
         c.comp = Comp::new("teste", 1080, 1920, 30.0, 5.0);
         for i in 0..3 {
-            let n = c.comp.add(LayerKind::Shape { shape: ShapeSpec { kind: ShapeKind::Rect { w: 100.0, h: 100.0, round: 0.0 }, ..Default::default() } });
+            let n = c.comp.add(LayerKind::Shape {
+                shape: ShapeSpec {
+                    kind: ShapeKind::Rect {
+                        w: 100.0,
+                        h: 100.0,
+                        round: 0.0,
+                    },
+                    ..Default::default()
+                },
+            });
             c.comp.layers[n].transform.position = Animated::new([500.0, 300.0 + i as f32 * 200.0]);
         }
         c.multi = c.comp.layers.iter().map(|l| l.id).collect();
@@ -2261,7 +5782,9 @@ mod tests {
     fn um_preset_escreve_chaves_com_curva() {
         let mut c = Cinema::default();
         c.comp = Comp::new("teste", 1080, 1920, 30.0, 5.0);
-        let i = c.comp.add(LayerKind::Solid { color: [1.0, 1.0, 1.0] });
+        let i = c.comp.add(LayerKind::Solid {
+            color: [1.0, 1.0, 1.0],
+        });
         c.selected = Some(i);
         c.multi = vec![c.comp.layers[i].id];
         c.quick = QuickPreset::Pop;
@@ -2269,7 +5792,10 @@ mod tests {
         let l = &c.comp.layers[i];
         assert_eq!(l.opacity.keys.len(), 2);
         assert_eq!(l.transform.scale.keys.len(), 2);
-        assert!(l.transform.scale.keys[0].ease.is_some(), "a entrada guarda a curva");
+        assert!(
+            l.transform.scale.keys[0].ease.is_some(),
+            "a entrada guarda a curva"
+        );
         assert!(l.opacity.keys[0].ease.is_some());
     }
 
@@ -2310,12 +5836,107 @@ mod tests {
     fn a_resposta_da_chave_chega_ao_desenho() {
         let mut c = Cinema::default();
         c.comp = Comp::new("teste", 64, 64, 30.0, 2.0);
-        let i = c.comp.add(LayerKind::Solid { color: [1.0, 0.0, 0.0] });
+        let i = c.comp.add(LayerKind::Solid {
+            color: [1.0, 0.0, 0.0],
+        });
         let l = &mut c.comp.layers[i];
         l.opacity.set(0.0, 0.0, Interp::Linear);
         l.opacity.set(0.5, 100.0, Interp::Linear);
-        l.opacity.keys[1].response = Some(Response { amount: 30.0, frequency: 2.0, decay: 5.0, duration: 1.0, mode: ResponseMode::Oscillate });
-        let peak = (50..=120).map(|n| l.opacity.at(n as f64 / 100.0)).fold(f32::MIN, f32::max);
+        l.opacity.keys[1].response = Some(Response {
+            amount: 30.0,
+            frequency: 2.0,
+            decay: 5.0,
+            duration: 1.0,
+            mode: ResponseMode::Oscillate,
+        });
+        let peak = (50..=120)
+            .map(|n| l.opacity.at(n as f64 / 100.0))
+            .fold(f32::MIN, f32::max);
         assert!(peak > 100.5, "a cauda deveria estourar a chave: {peak}");
+    }
+
+    #[test]
+    fn criar_composicao_guarda_tamanho_duracao_e_salva() {
+        let d = tempfile::tempdir().unwrap();
+        let mut c = Cinema::default();
+        c.create(d.path(), "estudo", 1920, 1080, 24.0, 3.5);
+        assert_eq!(c.comp.width, 1920);
+        assert_eq!(c.comp.height, 1080);
+        assert!((c.comp.fps - 24.0).abs() < 1e-9);
+        assert!((c.comp.duration - 3.5).abs() < 1e-9);
+        assert!(c.rel.as_deref().is_some_and(|r| r.ends_with(".comp.json")));
+        assert!(d.path().join(c.rel.as_deref().unwrap()).is_file());
+    }
+
+    #[test]
+    fn o_projeto_lista_tipo_tamanho_e_duracao() {
+        let d = tempfile::tempdir().unwrap();
+        let mut c = Cinema::default();
+        c.create(d.path(), "linha", 1280, 720, 30.0, 4.0);
+        c.refresh(d.path());
+        let row = c
+            .project_rows
+            .iter()
+            .find(|r| r.name == "linha")
+            .expect("a linha do projeto");
+        assert_eq!(row.kind, "comp");
+        assert_eq!((row.width, row.height), (1280, 720));
+        assert!((row.duration - 4.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn duplicar_e_apagar_camadas_mantem_a_selecao_valida() {
+        let mut c = Cinema::default();
+        c.comp = Comp::new("teste", 640, 360, 30.0, 5.0);
+        c.comp.add(LayerKind::Solid {
+            color: [1.0, 0.0, 0.0],
+        });
+        c.comp.add(LayerKind::Solid {
+            color: [0.0, 1.0, 0.0],
+        });
+        c.selected = Some(0);
+        c.multi = vec![c.comp.layers[0].id];
+        c.duplicate_layer();
+        assert_eq!(c.comp.layers.len(), 3);
+        assert_eq!(c.selected, Some(1));
+        c.delete_selected();
+        assert_eq!(c.comp.layers.len(), 2);
+        assert!(c.selected.is_some_and(|i| i < 2));
+        assert_eq!(c.multi.len(), 1);
+    }
+
+    #[test]
+    fn marcar_entrada_e_saida_usa_o_playhead() {
+        let mut c = Cinema::default();
+        c.comp = Comp::new("teste", 640, 360, 30.0, 5.0);
+        c.comp.add(LayerKind::Solid {
+            color: [1.0, 0.0, 0.0],
+        });
+        c.selected = Some(0);
+        c.time = 1.5;
+        c.mark_in();
+        assert!((c.comp.layers[0].in_point - 1.5).abs() < 1e-9);
+        c.time = 3.0;
+        c.mark_out();
+        assert!((c.comp.layers[0].out_point - 3.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn o_catalogo_de_efeitos_filtra_pelo_nome() {
+        assert!(EffectPreset::Blur.matches("blu"));
+        assert!(EffectPreset::TornEdges.matches("rasgada"));
+        assert!(!EffectPreset::Glow.matches("retícula"));
+        assert_eq!(
+            EffectPreset::ALL.iter().filter(|e| e.matches("")).count(),
+            6
+        );
+    }
+
+    #[test]
+    fn o_workspace_render_abre_a_fila() {
+        let mut c = Cinema::default();
+        c.set_workspace(Workspace::Render);
+        assert_eq!(c.bottom_tab, BottomTab::Queue);
+        assert_eq!(c.right_tab, RightTab::Preview);
     }
 }
