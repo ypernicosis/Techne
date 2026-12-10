@@ -238,20 +238,30 @@ ativa; os `wmGizmoGroup` desenham os eixos e os anéis.
 O modo modelagem translada isso para o egui:
 
 ```
-cabeçalho: objeto | editar   vértice | aresta | face   adicionar · malha · arquivo
-rail:      selecionar, mover, girar, escalar, extrudar, inset, corte em anel
-centro:    viewport (grade, eixos, faces, fios, pontos, gizmo, anel em preview)
+menus:     arquivo · editar · adicionar · render · janela · ajuda
+workspaces: layout | modelagem | escultura | uv | sombreamento | animação | render
+cabeçalho: objeto | editar   vértice | aresta | face   malha · snap
+rail:      selecionar, mover, girar, escalar, extrudar, inset, corte em anel, medir
+centro:    viewport (grade, eixos, faces, fios, pontos, gizmo, anel em preview,
+           gizmo de navegação X/Y/Z no canto, câmera/luz, sombreamento)
 direita:   outliner + objeto | modificador | material | cena
-rodapé:    modo, objeto, vértices/arestas/faces, dica, desfazer
+rodapé:    linha do tempo (250 quadros, playhead) + modo, objeto, v/a/f, desfazer
 ```
+
+`layout`, `modelagem` e `sombreamento` mudam o painel e a visão; `escultura`,
+`uv`, `animação` e `render` aparecem apagados com "em breve", porque o motor
+ainda não os tem. O mesmo critério vale para a faca no rail. A linha do tempo
+é uma régua real: move o quadro e toca, mas não há avaliação de chaves ainda.
 
 A câmera orbital usa `yaw`, `pitch` e `distance` em torno de um alvo; o
 `Home` enquadra. O botão do meio orbita, `Shift` + botão do meio move, a roda
 aproxima. O gizmo tem três eixos; o eixo sob o cursor restringe o transform.
-O renderer é o rasterizador de software do `model::render` — sem GPU, com
-z-buffer, normais suaves por vértice, materiais por face, grade, eixos e luz
-de estúdio. A seleção de vértice/aresta é feita em espaço de tela; a de face e
-a de objeto, por raio contra os triângulos.
+`G`/`R`/`S` abrem um transform modal: o ponteiro move, `X`/`Y`/`Z` prende o
+eixo, `Enter` ou clique confirma e `Esc` restaura o snapshot. O renderer é o
+rasterizador de software do `model::render` — sem GPU, com z-buffer, normais
+suaves por vértice, materiais por face, grade, eixos e luz de estúdio. A
+seleção de vértice/aresta é feita em espaço de tela; a de face e a de objeto,
+por raio contra os triângulos.
 
 ## 9. A UI de pintura
 
@@ -313,6 +323,7 @@ transform.
 O estudo é honesto sobre o limite. Ainda não há:
 
 - sculpt, UV unwrap, weight paint, texture paint;
+- corte por faca (o rail mostra o botão apagado) e corte por laço além do anel de quads;
 - animação de objeto (keyframes de transform) e drivers;
 - bibliotecas linkadas, overrides, geometria nodal;
 - bevel com vários segmentos e propagação de cantos (o chanfro é de uma

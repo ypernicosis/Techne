@@ -4,7 +4,7 @@
 //! dots and gizmos on top with egui, using the same camera projection.
 
 use super::bmesh::BMesh;
-use motor::math::{v3, V3, M4};
+use motor::math::{v3, M4, V3};
 use std::collections::HashSet;
 
 #[derive(Clone, Copy, Debug)]
@@ -37,14 +37,7 @@ impl Camera {
         let f = (self.target - eye).norm();
         let r = f.cross(v3(0.0, 0.0, 1.0)).norm();
         let u = r.cross(f).norm();
-        M4 {
-            m: [
-                r.x, r.y, r.z, -r.dot(eye),
-                u.x, u.y, u.z, -u.dot(eye),
-                f.x, f.y, f.z, -f.dot(eye),
-                0.0, 0.0, 0.0, 1.0,
-            ],
-        }
+        M4 { m: [r.x, r.y, r.z, -r.dot(eye), u.x, u.y, u.z, -u.dot(eye), f.x, f.y, f.z, -f.dot(eye), 0.0, 0.0, 0.0, 1.0] }
     }
 
     fn aspect(&self, w: f32, h: f32) -> f32 {
@@ -147,7 +140,11 @@ pub struct Options {
     pub background: [f32; 4],
     pub grid: bool,
     pub axes: bool,
+    /// Draw the wires on top of the shaded faces (the viewport's "fios").
     pub wireframe: bool,
+    /// Draw only the wires: no faces are rasterised. The Blender wireframe
+    /// shading, as opposed to the wire overlay.
+    pub wire_only: bool,
     /// Slight transparency of unselected objects in edit mode.
     pub dim_unselected: bool,
     /// The techne theme is dark: the grid is drawn with light-on-dark values
@@ -157,7 +154,7 @@ pub struct Options {
 
 impl Default for Options {
     fn default() -> Self {
-        Options { background: [0.058, 0.062, 0.072, 1.0], grid: true, axes: true, wireframe: false, dim_unselected: false, dark: true }
+        Options { background: [0.058, 0.062, 0.072, 1.0], grid: true, axes: true, wireframe: false, wire_only: false, dim_unselected: false, dark: true }
     }
 }
 
@@ -206,7 +203,13 @@ pub fn render(views: &[MeshView], cam: &Camera, w: u32, h: u32, opts: &Options) 
             let v = i as f32;
             let major = i % 5 == 0;
             let c = if opts.dark {
-                if i == 0 { [0.36, 0.38, 0.42] } else if major { [0.20, 0.22, 0.25] } else { [0.12, 0.13, 0.15] }
+                if i == 0 {
+                    [0.36, 0.38, 0.42]
+                } else if major {
+                    [0.20, 0.22, 0.25]
+                } else {
+                    [0.12, 0.13, 0.15]
+                }
             } else if i == 0 {
                 [0.46, 0.48, 0.51]
             } else if major {
@@ -227,8 +230,14 @@ pub fn render(views: &[MeshView], cam: &Camera, w: u32, h: u32, opts: &Options) 
     for view_obj in views {
         // model → world; the view matrix then puts us in camera space
         let mvp = view.mul(&view_obj.model);
-        let tint = if view_obj.selected { 1.02 } else if opts.dim_unselected { 0.55 } else { 1.0 };
-        for (ti, tri) in view_obj.tris.iter().enumerate() {
+        let tint = if view_obj.selected {
+            1.02
+        } else if opts.dim_unselected {
+            0.55
+        } else {
+            1.0
+        };
+        for (ti, tri) in view_obj.tris.iter().enumerate().filter(|_| !opts.wire_only) {
             let mut poly: Vec<(V3, V3)> = Vec::with_capacity(3); // view pos, world normal
             let mut ok = true;
             for &i in tri {
@@ -246,7 +255,9 @@ pub fn render(views: &[MeshView], cam: &Camera, w: u32, h: u32, opts: &Options) 
                 continue;
             }
             let smooth = view_obj.smooth.get(ti).copied().unwrap_or(false);
-            let face_n = norm(poly[0].1 + poly[1].1 + poly[2].1);
+            // Flat faces shade with their own face normal, not the average of
+            // the shared vertex normals (which made a cube show diagonals).
+            let face_n = if smooth { norm(poly[0].1 + poly[1].1 + poly[2].1) } else { norm((poly[1].0 - poly[0].0).cross(poly[2].0 - poly[0].0)) };
             let poly = clip_near(&poly, 0.02);
             if poly.len() < 3 {
                 continue;
@@ -267,9 +278,13 @@ pub fn render(views: &[MeshView], cam: &Camera, w: u32, h: u32, opts: &Options) 
                 raster_tri(&mut color, &mut depth, w, h, &screen, [a.0, b.0, d.0], n, c, tint, light_key, light_fill);
             }
         }
-        if opts.wireframe || view_obj.wire || view_obj.selected {
+        if opts.wire_only || opts.wireframe || view_obj.wire || view_obj.selected {
             let wc = if view_obj.selected {
-                if opts.dark { [0.95, 0.63, 0.22] } else { [0.78, 0.43, 0.12] }
+                if opts.dark {
+                    [0.95, 0.63, 0.22]
+                } else {
+                    [0.78, 0.43, 0.12]
+                }
             } else if opts.dark {
                 [0.72, 0.76, 0.80]
             } else {
