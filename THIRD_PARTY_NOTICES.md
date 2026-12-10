@@ -76,3 +76,21 @@ unchanged under `assets/zeron/parallax/` (see `third_party/zeron`), and are
 composed with per-depth pointer parallax in `src/wallpaper/parallax.rs`. Anthropic's `theme-examples` plugin informed the kinds of scenes (a
 pastoral scene with a feathered reading column, printed dunes, a koi pond);
 no scene code is copied.
+
+## Interfaces studied (behaviour, not code)
+
+The studios follow the interaction grammar of programs the user asked us to
+study. Where the reference is permissively licensed, ideas and file formats
+were reused with attribution; where it is GPL, only observable behaviour and
+layout were studied, and no source line was copied.
+
+| reference | licence | what we studied |
+| --- | --- | --- |
+| [EffectCraft](https://github.com/storytold/effectcraft) | MIT OR Apache-2.0 | the dock, the timeline, the viewer, the `.ecproj` format; the cinema studio reimplements the workflow in Rust |
+| [Godot](https://github.com/godotengine/godot) | MIT | the scene tree, inspector, output and play grammar of the game mode |
+| [Blender](https://github.com/blender/blender) | GPL-2.0-or-later | the workspace tabs, object/edit modes and G/R/S grammar; behaviour only |
+| [Zed](https://github.com/zed-industries/zed) | GPL-3.0 | the command palette, project tree and editor chrome; behaviour only |
+| [KiCad](https://github.com/KiCad/kicad-source-mirror) | GPL-3.0 | the schematic/board tabs, layers and DRC grammar; behaviour only |
+
+EffectCraft's `.ecproj` reader/writer in `core/src/compositor` was written for
+this project; the EffectCraft source was used as a reference for the format.
