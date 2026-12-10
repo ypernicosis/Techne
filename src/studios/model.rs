@@ -152,6 +152,26 @@ pub enum Panel {
     Scene,
 }
 
+/// Where the person asked to go while the model had unsaved work. The exit
+/// dialog decides between saving, discarding or staying; the intent waits in
+/// `Model::pending_leave`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Leave {
+    Hub,
+    Notes,
+    Vault,
+    Studio(crate::studios::Kind),
+    Close,
+}
+
+/// The three answers of the exit dialog.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum LeaveChoice {
+    Save,
+    Discard,
+    Cancel,
+}
+
 /// A reference picture drawn behind the viewport. The image library (and the
 /// Pinterest import behind it) feeds this, so both visual modes use it.
 pub struct Reference {
@@ -218,6 +238,13 @@ pub struct Model {
     pub name: String,
     /// The last `.tmodel` written or opened, as a vault-relative path.
     pub rel: Option<String>,
+    /// The document changed since it was last saved or opened. Drives the
+    /// asterisk in the title and the exit dialog; never auto-saved.
+    pub dirty: bool,
+    /// A leave asked for while dirty; `None` when nothing is waiting.
+    pub pending_leave: Option<Leave>,
+    /// The undo step of the pointer gesture in course, so a drag is one step.
+    gesture: Option<String>,
     pub hover_edge: Option<usize>,
     pub character_report: Option<String>,
     /// The two points of the measure tool; the second is empty while the
@@ -260,7 +287,7 @@ impl Default for Model {
                 }
             }
         }
-        Model {
+        let mut model = Model {
             scene,
             tool: Tool::Select,
             workspace: Workspace::Model,
@@ -288,6 +315,9 @@ impl Default for Model {
             help: false,
             name: "modelo".into(),
             rel: None,
+            dirty: false,
+            pending_leave: None,
+            gesture: None,
             hover_edge: None,
             character_report: None,
             measure: None,
@@ -300,7 +330,13 @@ impl Default for Model {
             renaming: None,
             rename_buf: String::new(),
             rename_fresh: false,
+        };
+        // A screenshot/dev hook: show the exit dialog on the first frame.
+        if std::env::var("TECHNE_MODEL_LEAVE").is_ok() {
+            model.dirty = true;
+            model.pending_leave = Some(Leave::Hub);
         }
+        model
     }
 }
 
@@ -320,6 +356,74 @@ impl Model {
         self.view_tex = None;
     }
 
+    /// A document change: one snapshot and the dirty flag. Every operation
+    /// that can be undone calls this instead of `push_undo` directly, so the
+    /// asterisk and the exit dialog can trust `dirty`.
+    fn edit(&mut self, label: impl Into<String>) {
+        self.scene.main.push_undo(label);
+        self.dirty = true;
+    }
+
+    /// One snapshot per pointer gesture: the first change pushes, the rest of
+    /// the drag reuses it (a slider drag is one undo step, not sixty).
+    fn begin_gesture(&mut self, key: impl Into<String>, label: impl Into<String>) {
+        let key = key.into();
+        if self.gesture.as_deref() == Some(key.as_str()) {
+            return;
+        }
+        self.edit(label);
+        self.gesture = Some(key);
+    }
+
+    fn end_gesture(&mut self) {
+        self.gesture = None;
+    }
+
+    /// Asks to leave the screen. True when it may go now; false when the exit
+    /// dialog has to answer first (the model is dirty).
+    pub fn request_leave(&mut self, to: Leave) -> bool {
+        if !self.dirty {
+            return true;
+        }
+        if self.pending_leave.is_none() {
+            self.pending_leave = Some(to);
+        }
+        false
+    }
+
+    /// Applies the dialog's answer. `Ok(Some(leave))` means the screen may go;
+    /// `Ok(None)` means stay (cancel); `Err` is a save failure that keeps both
+    /// the work and the dialog open.
+    pub fn resolve_leave(&mut self, choice: LeaveChoice, root: Option<&Path>) -> Result<Option<Leave>, String> {
+        let Some(to) = self.pending_leave else { return Ok(None) };
+        match choice {
+            LeaveChoice::Cancel => {
+                self.pending_leave = None;
+                Ok(None)
+            }
+            LeaveChoice::Discard => {
+                self.dirty = false;
+                self.pending_leave = None;
+                Ok(Some(to))
+            }
+            LeaveChoice::Save => {
+                let Some(root) = root else { return Err("sem cofre para salvar o modelo".into()) };
+                let Some(rel) = self.rel.clone() else {
+                    return Err("este modelo nunca foi salvo: arquivo › salvar .tmodel antes de sair".into());
+                };
+                self.save(&root.join(rel))?;
+                self.pending_leave = None;
+                Ok(Some(to))
+            }
+        }
+    }
+
+    /// Takes the pending leave after a Save As from the dialog (the write
+    /// already happened, so the door may open).
+    pub fn take_leave(&mut self) -> Option<Leave> {
+        self.pending_leave.take()
+    }
+
     /// Blender's "General" startup: a cube, a camera and a light, with the
     /// cube selected and the view framed on it.
     pub fn new_scene(&mut self) {
@@ -331,6 +435,8 @@ impl Model {
         self.scene.main.select_only(cube);
         self.frame();
         self.scene.main.clear_history();
+        self.dirty = true;
+        self.pending_leave = None;
         self.status = "nova cena: cubo, câmera, luz".into();
         self.touch(false);
     }
@@ -338,6 +444,7 @@ impl Model {
     pub fn add_camera(&mut self) {
         let id = self.add_camera_at(v3(3.6, -3.6, 2.6));
         self.scene.main.select_only(id);
+        self.dirty = true;
         self.status = "câmera adicionada".into();
         self.touch(false);
     }
@@ -345,6 +452,7 @@ impl Model {
     pub fn add_light(&mut self) {
         let id = self.add_light_at(v3(-2.6, -2.2, 4.0));
         self.scene.main.select_only(id);
+        self.dirty = true;
         self.status = "luz adicionada".into();
         self.touch(false);
     }
@@ -565,19 +673,18 @@ impl Model {
 
     pub fn use_texture(&mut self, path: &Path) {
         let Some(id) = self.active() else { return };
-        let Some(obj) = self.scene.main.object_mut(id) else {
-            return;
-        };
+        let mat_id = self.scene.main.object(id).and_then(|o| o.materials.first().copied());
+        let Some(mat_id) = mat_id else { return };
         let mut name = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "textura".into());
         if name.is_empty() {
             name = "textura".into();
         }
-        let mat_id = obj.materials.first().copied();
-        let Some(mat_id) = mat_id else { return };
+        self.edit("textura");
         if let Some(m) = self.scene.main.materials.iter_mut().find(|m| m.id == mat_id) {
             m.image = Some(path.to_string_lossy().into_owned());
             m.name = name;
         }
+        self.end_gesture();
         self.status = format!("textura no material: {}", path.display());
         self.touch(false);
     }
@@ -603,7 +710,7 @@ impl Model {
         let faces: Vec<Vec<u32>> = model.mesh.faces.iter().map(|f| f.clone()).collect();
         let mut bm = BMesh::from_parts(verts, faces, Some(face_mat));
         bm.recalc_normals();
-        self.scene.main.push_undo("inserir renda");
+        self.edit("inserir renda");
         let mut mats = Vec::new();
         for (m, _) in &slot_of {
             let c = lace::material_color(&model.spec, *m);
@@ -629,7 +736,7 @@ impl Model {
         let faces: Vec<Vec<u32>> = doc.cloth.faces.iter().map(|f| f.to_vec()).collect();
         let mut bm = BMesh::from_parts(verts, faces, None);
         bm.recalc_normals();
-        self.scene.main.push_undo("tecido com renda");
+        self.edit("tecido com renda");
         let c = doc.spec.cloth_color;
         let mat = self.scene.main.add_material("tecido", [c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0]);
         let cloth = self.scene.main.add_mesh_object_with_materials(format!("{name} · tecido"), bm, vec![mat]);
@@ -646,6 +753,7 @@ impl Model {
         let id = self.scene.main.add_primitive(kind, self.prim_size);
         self.scene.main.select_only(id);
         self.scene.leave_edit();
+        self.dirty = true;
         self.status = format!("{}: {} faces", kind.label(), self.scene.main.object_mesh(id).map(|m| m.faces.len()).unwrap_or(0));
         self.touch(false);
     }
@@ -654,7 +762,7 @@ impl Model {
         let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
         let bm = BMesh::from_obj(&text)?;
         let name = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "objeto".into());
-        self.scene.main.push_undo("importar OBJ");
+        self.edit("importar OBJ");
         let id = self.scene.main.add_mesh_object(name, bm);
         self.scene.main.select_only(id);
         self.scene.leave_edit();
@@ -666,6 +774,7 @@ impl Model {
     pub fn save(&mut self, path: &Path) -> Result<(), String> {
         io::save(&self.scene.main, path)?;
         self.name = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "modelo".into());
+        self.dirty = false;
         self.status = format!("salvo em {}", path.display());
         Ok(())
     }
@@ -676,6 +785,8 @@ impl Model {
         self.scene.leave_edit();
         self.scene.mode = ObjectMode::Object;
         self.scene.elem = Element::Face;
+        self.dirty = false;
+        self.pending_leave = None;
         self.touch(false);
         self.frame();
         self.status = format!("aberto {}", path.display());
@@ -917,7 +1028,7 @@ impl Model {
             }
             let orig: Vec<(u32, V3)> = verts.iter().map(|v| (*v, bm.verts[*v as usize].co)).collect();
             let id = self.scene.edit_object.unwrap_or(0);
-            self.scene.main.push_undo(tool.label());
+            self.edit(tool.label());
             self.drag = Some(Drag {
                 kind: DragKind::Transform { object: false, elem: self.elem(), mode: tool, orig_verts: orig, orig_objs: Vec::new(), center: local },
                 start,
@@ -932,7 +1043,7 @@ impl Model {
                 return;
             }
             let orig: Vec<(u32, techne_core::model::Transform)> = ids.iter().filter_map(|id| self.scene.main.object(*id).map(|o| (*id, o.transform.clone()))).collect();
-            self.scene.main.push_undo(tool.label());
+            self.edit(tool.label());
             self.drag = Some(Drag {
                 kind: DragKind::Transform { object: true, elem: Element::Face, mode: tool, orig_verts: Vec::new(), orig_objs: orig, center: world },
                 start,
@@ -1098,7 +1209,7 @@ impl Model {
             self.status = "selecione uma face para extrudar".into();
             return;
         }
-        self.scene.main.push_undo("extrudar");
+        self.edit("extrudar");
         self.drag = Some(Drag { kind: DragKind::Extrude { obj: id, orig }, start, axis: None, value: 0.0, keyboard: false });
         let _ = rect;
     }
@@ -1114,7 +1225,7 @@ impl Model {
             self.status = "selecione uma face para o inset".into();
             return;
         }
-        self.scene.main.push_undo("inset");
+        self.edit("inset");
         self.drag = Some(Drag { kind: DragKind::Inset { obj: id, orig }, start, axis: None, value: 0.0, keyboard: false });
         let _ = rect;
     }
@@ -1411,7 +1522,12 @@ impl Model {
             self.delete_objects();
             return;
         }
-        self.scene.main.push_undo("excluir");
+        let has = self.scene.edit_mesh().map(|bm| !bm.selected_vertices_for(self.elem()).is_empty()).unwrap_or(false);
+        if !has {
+            self.status = "nada selecionado para apagar".into();
+            return;
+        }
+        self.edit("excluir");
         let elem = self.elem();
         if let Some(bm) = self.scene.edit_mesh_mut() {
             bm.delete_selected(elem);
@@ -1426,9 +1542,8 @@ impl Model {
         if ids.is_empty() {
             return;
         }
-        for id in ids {
-            self.scene.main.delete_object(id);
-        }
+        self.scene.main.delete_objects(&ids);
+        self.dirty = true;
         self.touch(false);
         self.status = "objeto excluído".into();
     }
@@ -1437,7 +1552,7 @@ impl Model {
         if self.scene.mode != ObjectMode::Edit {
             return;
         }
-        self.scene.main.push_undo("juntar vértices");
+        self.edit("juntar vértices");
         if let Some(bm) = self.scene.edit_mesh_mut() {
             bm.merge_selected_verts();
             self.scene.main.touch_geometry();
@@ -1450,7 +1565,7 @@ impl Model {
         if self.scene.mode != ObjectMode::Edit {
             return;
         }
-        self.scene.main.push_undo("preencher");
+        self.edit("preencher");
         let ok = if let Some(bm) = self.scene.edit_mesh_mut() {
             let ok = bm.fill_selected_edges();
             self.scene.main.touch_geometry();
@@ -1558,7 +1673,9 @@ impl App {
                     st.model.scene.main.undo();
                     st.model.touch(true);
                 }
-                ui.label(RichText::new(&st.model.name).size(10.5).color(p.faint));
+                let title = if st.model.dirty { format!("{} *", st.model.name) } else { st.model.name.clone() };
+                ui.label(RichText::new(title).size(10.5).color(p.faint))
+                    .on_hover_text(if st.model.dirty { "trabalho não salvo · arquivo › salvar .tmodel" } else { "sem mudanças desde o último save" });
             });
         });
 
@@ -1671,6 +1788,13 @@ impl App {
         }
         if st.model.add_menu.is_some() {
             self.model_add_popup(st, ui, p, &root);
+        }
+        // A drag is one undo step: close the gate when the hand (and the
+        // field) let go. While a slider is held or a field keeps focus, the
+        // gesture stays open and no new snapshot is pushed.
+        let holding = ui.input(|i| i.pointer.any_down()) || ui.ctx().memory(|m| m.focused().is_some());
+        if !holding {
+            st.model.end_gesture();
         }
         // repaint while a drag is live or the playhead is running
         let touched = REPAINT.with(|r| r.replace(false));
@@ -2009,6 +2133,7 @@ impl App {
             if let Some(id) = st.model.scene.main.active_object_id() {
                 if let Some(new) = st.model.scene.main.duplicate_object(id) {
                     st.model.scene.main.select_only(new);
+                    st.model.dirty = true;
                 }
             }
             st.model.touch(false);
@@ -2166,6 +2291,7 @@ impl App {
             if let Some(id) = st.model.scene.main.active_object_id() {
                 if let Some(new) = st.model.scene.main.duplicate_object(id) {
                     st.model.scene.main.select_only(new);
+                    st.model.dirty = true;
                 }
             }
             st.model.touch(false);
@@ -2368,9 +2494,12 @@ impl App {
                             if st.model.scene.mode == ObjectMode::Edit {
                                 let edge = st.model.hover_edge.or_else(|| st.model.near_edge(pos, rect));
                                 if let Some(edge) = edge {
-                                    st.model.scene.main.push_undo("corte em anel");
-                                    let ok = st.model.scene.edit_mesh_mut().map(|bm| bm.loop_cut(edge)).unwrap_or(false);
+                                    // Probe on a copy so a failed cut leaves no
+                                    // empty step on the undo stack.
+                                    let ok = st.model.scene.edit_mesh().cloned().map(|mut bm| bm.loop_cut(edge)).unwrap_or(false);
                                     if ok {
+                                        st.model.edit("corte em anel");
+                                        st.model.scene.edit_mesh_mut().map(|bm| bm.loop_cut(edge));
                                         st.model.scene.main.touch_geometry();
                                         st.model.touch_select();
                                         st.model.status = "corte em anel".into();
@@ -2513,6 +2642,7 @@ impl App {
                 );
                 if eye.on_hover_text("visibilidade da coleção").clicked() {
                     visible = !visible;
+                    st.model.edit("visibilidade da coleção");
                     if let Some(col) = st.model.scene.main.collections.iter_mut().find(|x| x.id == c.id) {
                         col.visible = visible;
                     }
@@ -2565,6 +2695,7 @@ impl App {
                 if visible { p.muted } else { p.faint },
             );
             if eye.on_hover_text("visibilidade").clicked() {
+                st.model.edit("visibilidade");
                 st.model.scene.main.set_object_visible(id, !visible);
                 st.model.touch(false);
             }
@@ -2581,6 +2712,7 @@ impl App {
                 } else if enter || te.lost_focus() {
                     let new = st.model.rename_buf.trim().to_string();
                     if !new.is_empty() {
+                        st.model.begin_gesture(format!("rename/{id}"), "renomear");
                         st.model.scene.main.rename_object(id, new);
                     }
                     st.model.renaming = None;
@@ -2610,12 +2742,14 @@ impl App {
                     if kit::menu_item(ui, icons::COPY, "duplicar", p) {
                         if let Some(new) = st.model.scene.main.duplicate_object(id) {
                             st.model.scene.main.select_only(new);
+                            st.model.dirty = true;
                         }
                         st.model.touch(false);
                         ui.close();
                     }
                     if kit::menu_danger(ui, icons::TRASH_2, "excluir", p) {
                         st.model.scene.main.delete_object(id);
+                        st.model.dirty = true;
                         st.model.touch(false);
                         ui.close();
                     }
@@ -2638,6 +2772,7 @@ impl App {
         ui.horizontal(|ui| {
             let r = ui.add(egui::TextEdit::singleline(&mut name).desired_width(170.0).font(egui::TextStyle::Body));
             if r.changed() {
+                st.model.begin_gesture(format!("rename/{id}"), "renomear");
                 st.model.scene.main.rename_object(id, name.clone());
             }
         });
@@ -2679,6 +2814,9 @@ impl App {
             changed = true;
         }
         if changed {
+            // One snapshot for the whole drag; the next frame of the same
+            // slider already finds the gesture open.
+            st.model.begin_gesture(format!("transform/{id}"), "transformar");
             if let Some(o) = st.model.scene.main.object_mut(id) {
                 o.transform = t;
             }
@@ -2688,11 +2826,13 @@ impl App {
         ui.add_space(4.0);
         let mut visible = obj.visible;
         if ui.checkbox(&mut visible, "visível").changed() {
+            st.model.edit("visibilidade");
             st.model.scene.main.set_object_visible(id, visible);
         }
         let color = st.model.scene.main.object(id).map(|o| o.color).unwrap_or([0.6, 0.6, 0.6]);
         let mut c = color;
         if ui.color_edit_button_rgb(&mut c).changed() {
+            st.model.begin_gesture(format!("cor/{id}"), "cor do objeto");
             if let Some(o) = st.model.scene.main.object_mut(id) {
                 o.color = c;
             }
@@ -2727,7 +2867,7 @@ impl App {
             if kit::quiet(ui, Some(icons::SHAPES), "cabeça base", p).clicked() {
                 let bm = lowpoly::head(&HeadSpec::default());
                 let n = bm.verts.len();
-                st.model.scene.main.push_undo("cabeça base");
+                st.model.edit("cabeça base");
                 let new = st.model.scene.main.add_mesh_object("cabeça", bm);
                 st.model.scene.main.select_only(new);
                 st.model.scene.leave_edit();
@@ -2740,7 +2880,7 @@ impl App {
                 let hs = HairSpec::default();
                 let bm = lowpoly::hair(&hs, &HeadSpec::default());
                 let n = bm.faces.len();
-                st.model.scene.main.push_undo("cabelo em cards");
+                st.model.edit("cabelo em cards");
                 let new = st.model.scene.main.add_mesh_object("cabelo", bm);
                 st.model.scene.main.select_only(new);
                 st.model.scene.leave_edit();
@@ -2832,6 +2972,7 @@ impl App {
                 }
             });
             if changed {
+                st.model.begin_gesture(format!("modifier/{id}/{i}"), "modificador");
                 if let Some(o) = st.model.scene.main.object_mut(id) {
                     if i < o.modifiers.len() {
                         o.modifiers[i] = md;
@@ -2844,10 +2985,12 @@ impl App {
         }
         if let Some(i) = remove {
             st.model.scene.main.remove_modifier(id, i);
+            st.model.dirty = true;
             st.model.touch(false);
         }
         if let Some((i, up)) = moveit {
             st.model.scene.main.move_modifier(id, i, up);
+            st.model.dirty = true;
             st.model.touch(false);
         }
         ui.add_space(4.0);
@@ -2862,6 +3005,7 @@ impl App {
                         _ => Modifier::Bevel { width: st.model.bevel_width },
                     };
                     st.model.scene.main.add_modifier(id, md);
+                    st.model.dirty = true;
                     st.model.touch(false);
                 }
             }
@@ -2895,6 +3039,7 @@ impl App {
                 }
             }
             if changed {
+                st.model.begin_gesture(format!("material/{slot}"), "material");
                 if let Some(m) = st.model.scene.main.materials.iter_mut().find(|m| m.id == *slot) {
                     m.base_color = color;
                     m.roughness = rough;
@@ -2908,10 +3053,12 @@ impl App {
             add = true;
         }
         if add {
+            st.model.edit("novo material");
             let idm = st.model.scene.main.add_material("material", [0.7, 0.62, 0.5]);
             if let Some(obj) = st.model.scene.main.object_mut(id) {
                 obj.materials.push(idm);
             }
+            st.model.end_gesture();
             st.model.touch(false);
         }
         ui.label(RichText::new("Com o modo face ativo, mostra/oculta o slot da face selecionada.").size(9.5).color(p.faint));
@@ -3120,7 +3267,7 @@ impl Model {
         if self.scene.mode != ObjectMode::Edit {
             return;
         }
-        self.scene.main.push_undo("subdividir");
+        self.edit("subdividir");
         if let Some(bm) = self.scene.edit_mesh_mut() {
             bm.subdivide_selected_faces();
             self.scene.main.touch_geometry();
@@ -3134,7 +3281,7 @@ impl Model {
             self.status = "normais: entre no modo editar".into();
             return;
         }
-        self.scene.main.push_undo("recalcular normais");
+        self.edit("recalcular normais");
         if let Some(bm) = self.scene.edit_mesh_mut() {
             bm.recalc_normals();
             self.scene.main.touch_geometry();
@@ -3148,7 +3295,7 @@ impl Model {
             self.status = "normais: entre no modo editar".into();
             return;
         }
-        self.scene.main.push_undo("inverter normais");
+        self.edit("inverter normais");
         if let Some(bm) = self.scene.edit_mesh_mut() {
             if bm.selected_faces().is_empty() {
                 bm.flip_all();
@@ -3184,7 +3331,7 @@ impl Model {
         if self.scene.mode != ObjectMode::Edit {
             return;
         }
-        self.scene.main.push_undo("extrudar");
+        self.edit("extrudar");
         if let Some(bm) = self.scene.edit_mesh_mut() {
             if !bm.selected_faces().is_empty() {
                 bm.extrude_region(0.2);
@@ -3199,7 +3346,7 @@ impl Model {
         if self.scene.mode != ObjectMode::Edit {
             return;
         }
-        self.scene.main.push_undo("inset");
+        self.edit("inset");
         if let Some(bm) = self.scene.edit_mesh_mut() {
             if !bm.selected_faces().is_empty() {
                 let amount = self.inset_amount;
@@ -3288,5 +3435,99 @@ mod tests {
         assert_eq!(Shade::Material.next(), Shade::Solid);
         assert!(Workspace::Sculpt.available() == false);
         assert!(Workspace::Model.available());
+    }
+
+    #[test]
+    fn o_arrasto_de_transformar_e_um_passo_so_no_desfazer() {
+        let mut m = Model::default();
+        let id = m.scene.main.active_object_id().expect("cubo");
+        let before = m.scene.main.object(id).unwrap().transform.location;
+        m.scene.main.clear_history();
+        assert!(!m.dirty);
+
+        // A palette drag: several frames, one gesture key.
+        for x in [1.0f32, 2.0, 3.0] {
+            m.begin_gesture(format!("transform/{id}"), "transformar");
+            m.scene.main.object_mut(id).unwrap().transform.location = v3(x, 0.0, 0.0);
+            m.scene.main.touch_transform();
+        }
+        m.end_gesture();
+        assert!(m.dirty, "editar marca o documento como sujo");
+
+        assert!(m.scene.main.undo(), "há um passo para desfazer");
+        assert_eq!(m.scene.main.object(id).unwrap().transform.location, before, "o gesto inteiro volta de uma vez");
+        assert!(!m.scene.main.can_undo(), "o arrasto não empilhou um passo por quadro");
+
+        assert!(m.scene.main.redo());
+        assert_eq!(m.scene.main.object(id).unwrap().transform.location, v3(3.0, 0.0, 0.0));
+    }
+
+    #[test]
+    fn a_operacao_de_malha_volta_no_desfazer_e_refaz() {
+        let mut m = Model::default();
+        let id = m.scene.main.active_object_id().expect("cubo");
+        m.enter_edit();
+        {
+            let bm = m.scene.edit_mesh_mut().expect("modo editar");
+            bm.faces[0].sel = true;
+        }
+        m.extrude_click();
+        assert_eq!(m.scene.main.object_mesh(id).unwrap().faces.len(), 10);
+        assert!(m.dirty);
+
+        assert!(m.scene.main.undo());
+        assert_eq!(m.scene.main.object_mesh(id).unwrap().faces.len(), 6, "extrudar volta inteiro");
+        assert!(m.scene.main.redo());
+        assert_eq!(m.scene.main.object_mesh(id).unwrap().faces.len(), 10, "refazer reaplica a extrusão");
+    }
+
+    #[test]
+    fn o_dialogo_de_saida_nao_deixa_sair_sem_decisao() {
+        let mut m = Model::default();
+        assert!(!m.dirty);
+        assert!(m.request_leave(Leave::Hub), "documento limpo sai direto");
+
+        m.edit("teste");
+        assert!(m.dirty);
+        assert!(!m.request_leave(Leave::Hub), "documento sujo pede o diálogo");
+        assert_eq!(m.pending_leave, Some(Leave::Hub));
+
+        // cancelar mantém o trabalho e fecha o diálogo
+        assert_eq!(m.resolve_leave(LeaveChoice::Cancel, None).unwrap(), None);
+        assert!(m.pending_leave.is_none());
+        assert!(m.dirty, "cancelar não pode limpar o sujo");
+
+        // descartar libera a saída
+        assert!(!m.request_leave(Leave::Notes));
+        assert_eq!(m.resolve_leave(LeaveChoice::Discard, None).unwrap(), Some(Leave::Notes));
+        assert!(!m.dirty);
+        assert!(m.pending_leave.is_none());
+    }
+
+    #[test]
+    fn salvar_no_dialogo_grava_e_limpa_o_sujo() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path();
+        let mut m = Model::default();
+        let p = root.join("Modelos/peca.tmodel");
+        m.save(&p).unwrap();
+        m.rel = Some("Modelos/peca.tmodel".into());
+        m.edit("teste");
+        assert!(!m.request_leave(Leave::Close));
+
+        // sem caminho, salvar não inventa um arquivo: o diálogo fica aberto
+        m.rel = None;
+        assert!(m.resolve_leave(LeaveChoice::Save, Some(root)).is_err());
+        assert!(m.pending_leave.is_some(), "o diálogo continua esperando");
+        assert!(m.dirty);
+
+        // com caminho, salva pelo rel e libera a saída
+        m.rel = Some("Modelos/peca.tmodel".into());
+        let to = m.resolve_leave(LeaveChoice::Save, Some(root)).unwrap();
+        assert_eq!(to, Some(Leave::Close));
+        assert!(!m.dirty);
+        assert!(p.is_file());
+        let text = std::fs::read_to_string(&p).unwrap();
+        assert!(text.contains(io::FORMAT));
     }
 }

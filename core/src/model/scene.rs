@@ -448,8 +448,29 @@ impl Main {
     }
 
     pub fn delete_object(&mut self, id: Id) -> bool {
-        let Some(obj) = self.object(id).cloned() else { return false };
+        if self.object(id).is_none() {
+            return false;
+        }
         self.push_undo("excluir objeto");
+        self.delete_object_data(id)
+    }
+
+    /// Deletes several objects as ONE undo step (the outliner's delete of a
+    /// selection). Returns how many were removed.
+    pub fn delete_objects(&mut self, ids: &[Id]) -> usize {
+        let alive: Vec<Id> = ids.iter().copied().filter(|id| self.object(*id).is_some()).collect();
+        if alive.is_empty() {
+            return 0;
+        }
+        self.push_undo("excluir objetos");
+        for id in &alive {
+            self.delete_object_data(*id);
+        }
+        alive.len()
+    }
+
+    fn delete_object_data(&mut self, id: Id) -> bool {
+        let Some(obj) = self.object(id).cloned() else { return false };
         self.objects.retain(|o| o.id != id);
         if let Some(mesh_id) = obj.mesh {
             if !self.objects.iter().any(|o| o.mesh == Some(mesh_id)) {
