@@ -1190,7 +1190,7 @@ impl Comp {
             let needs_layer = !layer.effects.is_empty() || layer.blend != Blend::Normal;
             if needs_layer {
                 let mut lp = Pixmap::new(w, h)?;
-                self.draw_content(&mut lp, kind, t, local, scale, 1.0, cache, root)?;
+                self.draw_content(&mut lp, kind, t, local, 1.0, cache, root)?;
                 for e in &layer.effects {
                     match e {
                         Effect::Blur { radius } => blur_pixmap(&mut lp, radius * scale),
@@ -1224,13 +1224,13 @@ impl Comp {
                 }
                 out.draw_pixmap(0, 0, lp.as_ref(), &PixmapPaint { opacity, blend_mode: layer.blend.sk(), quality: FilterQuality::Bilinear }, SkTransform::identity(), None);
             } else {
-                self.draw_content(&mut out, kind, t, local, scale, opacity, cache, root)?;
+                self.draw_content(&mut out, kind, t, local, opacity, cache, root)?;
             }
         }
         Some(out)
     }
 
-    fn draw_content(&self, out: &mut Pixmap, kind: &LayerKind, t: SkTransform, local: f64, scale: f32, opacity: f32, cache: &mut RenderCache, root: &Path) -> Option<()> {
+    fn draw_content(&self, out: &mut Pixmap, kind: &LayerKind, t: SkTransform, local: f64, opacity: f32, cache: &mut RenderCache, root: &Path) -> Option<()> {
         match kind {
             LayerKind::Solid { color: c } => {
                 let mut b = PathBuilder::new();
@@ -1240,18 +1240,18 @@ impl Comp {
                 out.fill_path(&path, &paint([c[0], c[1], c[2], 1.0], opacity), FillRule::Winding, t, None);
             }
             LayerKind::Text { text } => {
-                if let Some(path) = text_path(text, scale) {
+                if let Some(path) = text_path(text, 1.0) {
                     out.fill_path(&path, &paint(text.fill, opacity), FillRule::Winding, t, None);
                     if text.stroke_width > 0.0 && text.stroke[3] > 0.0 {
-                        out.stroke_path(&path, &paint(text.stroke, opacity), &Stroke { width: text.stroke_width * scale, ..Default::default() }, t, None);
+                        out.stroke_path(&path, &paint(text.stroke, opacity), &Stroke { width: text.stroke_width, ..Default::default() }, t, None);
                     }
                 }
             }
             LayerKind::Shape { shape } => {
-                if let Some(path) = shape_path(&shape.kind, scale) {
+                if let Some(path) = shape_path(&shape.kind, 1.0) {
                     out.fill_path(&path, &paint(shape.fill, opacity), FillRule::Winding, t, None);
                     if shape.stroke_width > 0.0 && shape.stroke[3] > 0.0 {
-                        out.stroke_path(&path, &paint(shape.stroke, opacity), &Stroke { width: shape.stroke_width * scale, ..Default::default() }, t, None);
+                        out.stroke_path(&path, &paint(shape.stroke, opacity), &Stroke { width: shape.stroke_width, ..Default::default() }, t, None);
                     }
                 }
             }
@@ -1366,6 +1366,21 @@ mod tests {
         let p = c.render(d.path(), 0.0, 1.0, &mut cache).unwrap();
         let px = p.pixel(32, 32).unwrap();
         assert!(px.red() > 200 && px.green() < 20, "{:?}", px);
+    }
+
+    #[test]
+    fn a_escala_do_preview_nao_encolhe_a_forma_duas_vezes() {
+        // A 200×100 comp rendered at 0.5 is 100×50 pixels; a 100×50 rectangle
+        // centred on it should reach (40, 25), not stop at half that size.
+        let mut c = Comp::new("escala", 200, 100, 30.0, 1.0);
+        c.background = [0.0, 0.0, 0.0, 1.0];
+        let i = c.add(LayerKind::Shape { shape: ShapeSpec { kind: ShapeKind::Rect { w: 100.0, h: 50.0, round: 0.0 }, fill: [1.0, 1.0, 1.0, 1.0], ..Default::default() } });
+        c.layers[i].transform.position = Animated::new([100.0, 50.0]);
+        let d = tempfile::tempdir().unwrap();
+        let mut cache = RenderCache::default();
+        let p = c.render(d.path(), 0.0, 0.5, &mut cache).unwrap();
+        let edge = p.pixel(40, 25).unwrap();
+        assert!(edge.red() > 200, "a forma deveria chegar à borda do quadro: {edge:?}");
     }
 
     #[test]
