@@ -4,6 +4,8 @@
 
 **a casa dos cinco estúdios.**
 
+A porta da suíte é a **anima** ([github.com/ypernicosis/anima](https://github.com/ypernicosis/anima)): um vault, dois modos — o ateliet para pensar e o techne para fazer.
+
 O ateliet é o lugar onde as coisas são pensadas. O techne é onde elas são feitas: cinco estúdios num app só, e as obras que juntam o que cada um produz.
 
 | estúdio | o ofício | o que já funciona |
@@ -60,13 +62,13 @@ A arquitetura e os testes de cada estúdio estão em [docs/ESTUDOS.md](docs/ESTU
 
 ## a marca
 
-O símbolo é o painel redondo do ateliet, fechado em tinta e cortado por duas medianizes a 13°. No ateliê esse painel ainda estava em azul não-fotográfico — a parte do desenho que não foi passada a limpo. Aqui ele está inteiro, e o azul ficou no miolo: o eixo em volta do qual a peça gira.
+O símbolo é o painel redondo do ateliet, fechado em tinta, agora usinado como uma engrenagem sólida de doze dentes. As duas medianizes a 13° viraram um rebaixo que termina antes do aro: a peça não é cortada de fora a fora, e os quatro quadrantes de três dentes continuam inteiros. No ateliê esse painel ainda estava em azul não-fotográfico — a parte do desenho que não foi passada a limpo. Aqui ele está inteiro, e o azul ficou no miolo: o eixo em volta do qual a peça gira.
 
 ![o símbolo](brand/plate-mark.svg)
 
 ## o logotipo
 
-A palavra é Newsreader Italic, a mesma do ateliet, em corpo de display. O disco assenta na linha de base e tem 1,08 da altura das maiúsculas; o espaço até a letra é 0,36 do diâmetro. O logotipo sai em contornos, então nenhuma fonte vai junto.
+A palavra é Newsreader Italic, a mesma do ateliet, em corpo de display. A engrenagem assenta na linha de base e tem 1,08 da altura das maiúsculas; o espaço até a letra é 0,36 do diâmetro. O logotipo sai em contornos, então nenhuma fonte vai junto.
 
 ![o logotipo](brand/plate-lockup.svg)
 
