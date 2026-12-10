@@ -1,29 +1,169 @@
-//! Dev studio: a KiCad-inspired schematic + PCB workflow, a code workbench
-//! and a DC simulator.
+//! Dev studio: three explicit modes with the grammar of their references.
 //!
-//! Schematic → netlist → footprints on the board → tracks/vias → DRC →
-//! KiCad/Gerber/SVG. The EDA model lives in `techne_core::eda`; this file is
-//! the canvas and the inspector.
+//! - **jogo** — Godot: `2d | 3d | script | assetlib`, play/pause/stop, scene
+//!   tree, viewport, inspector and the bottom panel (saída, depuração,
+//!   animação). The game project (`Dev/jogo.json`) is the source of truth.
+//! - **código** — Zed: file tree, tabs, breadcrumbs, line numbers, real syntax
+//!   colour, modification gutter, command palette and find. A node's script
+//!   opens here; saving reloads the scene.
+//! - **placa** — KiCad: `esquema | placa | biblioteca`, tool rail, layer panel
+//!   with colours, DRC and ratsnest. The EDA engine is the existing one.
+//!
+//! The EDA model lives in `techne_core::eda`; the game scene in `game.rs`; the
+//! text engine (buffers, tree, tokenizer) in `text.rs`.
+
+mod game;
+mod text;
 
 use crate::app::App;
 use crate::studios::{header, Studio};
-use eframe::egui;
+use crate::theme::Palette;
+use eframe::egui::{self, Color32};
+use game::{GameScene, NodeKind};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use techne_core::dev::{solve, Circuit, Part, Solution};
+use techne_core::eda::{
+    from_kicad_pcb, Comp, DrcError, Footprint, Label, Layer, Pad, Pcb, Schematic, Symbol, Track,
+    Via, Wire,
+};
 use techne_core::native::{Kind as NativeKind, Package};
-use techne_core::eda::{from_kicad_pcb, Comp, DrcError, Footprint, Label, Layer, Pad, Pcb, Schematic, Symbol, Track, Via, Wire};
+use text::{Buffer, Lang};
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Tab {
-    Code,
-    Schematic,
-    Board,
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Mode {
+    #[default]
+    Jogo,
+    Codigo,
+    Placa,
+}
+
+impl Mode {
+    pub fn key(self) -> &'static str {
+        match self {
+            Mode::Jogo => "jogo",
+            Mode::Codigo => "codigo",
+            Mode::Placa => "placa",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Mode::Jogo => "jogo",
+            Mode::Codigo => "código",
+            Mode::Placa => "placa",
+        }
+    }
+
+    pub fn icon(self) -> &'static str {
+        match self {
+            Mode::Jogo => crate::icons::PUZZLE,
+            Mode::Codigo => crate::icons::CODE,
+            Mode::Placa => crate::icons::COMPONENT,
+        }
+    }
+
+    pub fn index(self) -> usize {
+        match self {
+            Mode::Jogo => 0,
+            Mode::Codigo => 1,
+            Mode::Placa => 2,
+        }
+    }
+
+    pub fn from_index(i: usize) -> Mode {
+        match i {
+            1 => Mode::Codigo,
+            2 => Mode::Placa,
+            _ => Mode::Jogo,
+        }
+    }
+
+    pub fn from_key(s: &str) -> Option<Mode> {
+        match s.trim().to_ascii_lowercase().replace('ó', "o").as_str() {
+            "jogo" | "game" | "godot" => Some(Mode::Jogo),
+            "codigo" | "code" | "zed" | "código" => Some(Mode::Codigo),
+            "placa" | "board" | "kicad" | "pcb" => Some(Mode::Placa),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum GameView {
+    #[default]
+    TwoD,
+    ThreeD,
+    Script,
+    Assets,
+}
+
+impl GameView {
+    pub fn index(self) -> usize {
+        match self {
+            GameView::TwoD => 0,
+            GameView::ThreeD => 1,
+            GameView::Script => 2,
+            GameView::Assets => 3,
+        }
+    }
+
+    pub fn from_index(i: usize) -> GameView {
+        match i {
+            1 => GameView::ThreeD,
+            2 => GameView::Script,
+            3 => GameView::Assets,
+            _ => GameView::TwoD,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum PlacaView {
+    Esquema,
+    #[default]
+    Placa,
+    Biblioteca,
     Sim,
-    Motor,
-    /// The game-asset light: rim-lit sprite, normal map and GLSL.
-    Game,
+}
+
+impl PlacaView {
+    pub fn index(self) -> usize {
+        match self {
+            PlacaView::Esquema => 0,
+            PlacaView::Biblioteca => 2,
+            _ => 1,
+        }
+    }
+
+    pub fn from_index(i: usize) -> PlacaView {
+        match i {
+            0 => PlacaView::Esquema,
+            2 => PlacaView::Biblioteca,
+            _ => PlacaView::Placa,
+        }
+    }
+
+    pub fn from_key(s: &str) -> Option<PlacaView> {
+        match s.trim().to_ascii_lowercase().replace('ó', "o").as_str() {
+            "esquema" | "schematic" | "sch" => Some(PlacaView::Esquema),
+            "placa" | "board" | "pcb" => Some(PlacaView::Placa),
+            "biblioteca" | "library" | "lib" => Some(PlacaView::Biblioteca),
+            "sim" | "simulacao" | "spice" => Some(PlacaView::Sim),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum BottomTab {
+    #[default]
+    Saida,
+    Depuracao,
+    Animacao,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -53,6 +193,8 @@ struct Cfg {
     schematic: String,
     #[serde(default)]
     pcb: String,
+    #[serde(default)]
+    mode: String,
 }
 
 /// The dev studio's own engine viewport: a worker owns the simulation and the
@@ -82,22 +224,36 @@ pub enum MotorMsg {
 
 impl Default for Motor {
     fn default() -> Self {
-        Motor { tx: None, rx: None, tex: None, scene: 0, playing: true, status: String::new(), model: None, size: (480, 270) }
+        Motor {
+            tx: None,
+            rx: None,
+            tex: None,
+            scene: 0,
+            playing: true,
+            status: String::new(),
+            model: None,
+            size: (480, 270),
+        }
     }
 }
 
 pub struct Dev {
-    pub tab: Tab,
+    pub mode: Mode,
+    pub game_view: GameView,
+    pub placa_view: PlacaView,
+    pub bottom: BottomTab,
     pub motor: Motor,
     pub light: crate::studios::light::LightTool,
     pub folder: Option<PathBuf>,
+    folder_from_env: bool,
     files: Vec<String>,
-    pub open: Option<String>,
-    pub text: String,
-    saved: String,
-    pub dirty: bool,
+    listed_root: bool,
+    pub buffers: Vec<Buffer>,
+    active: usize,
     pub output: String,
     running: Option<Receiver<String>>,
+    child: Option<Arc<Mutex<Option<std::process::Child>>>>,
+    paused: bool,
     pub command: String,
     pub schematic: Schematic,
     pub pcb: Pcb,
@@ -107,6 +263,8 @@ pub struct Dev {
     pub sch_zoom: f32,
     pub pcb_tool: PcbTool,
     pub sel_fp: Option<usize>,
+    pub sel_track: Option<usize>,
+    pub sel_pad: Option<(usize, usize)>,
     pub route_start: Option<(f32, f32)>,
     pub route_net: String,
     pub pcb_layer: Layer,
@@ -123,32 +281,73 @@ pub struct Dev {
     pub circuit: Circuit,
     pub solution: Option<Solution>,
     pub circuit_error: Option<String>,
+    pub scene: GameScene,
+    pub sel_node: Option<u64>,
+    pub expanded: BTreeSet<String>,
+    pub palette_open: bool,
+    pub palette_query: String,
+    pub palette_sel: usize,
+    pub find_open: bool,
+    pub find_query: String,
+    pub find_at: usize,
+    find_jump: Option<(usize, usize)>,
+    editor_id: Option<egui::Id>,
+    pub anim_time: f32,
+    pub anim_playing: bool,
     drag_comp: Option<(usize, egui::Pos2, f32, f32)>,
     drag_fp: Option<(usize, egui::Pos2, f32, f32)>,
+    drag_node: Option<(u64, egui::Pos2, f32, f32)>,
     pcb_zoom: f32,
 }
 
 impl Default for Dev {
     fn default() -> Self {
-        let mut circuit = Circuit { nodes: 3, parts: Vec::new() };
-        circuit.parts.push(Part::Fonte { a: 1, b: 0, volts: 5.0 });
-        circuit.parts.push(Part::Resistor { a: 1, b: 2, ohms: 1000.0 });
-        circuit.parts.push(Part::Resistor { a: 2, b: 0, ohms: 1000.0 });
+        let mut circuit = Circuit {
+            nodes: 3,
+            parts: Vec::new(),
+        };
+        circuit.parts.push(Part::Fonte {
+            a: 1,
+            b: 0,
+            volts: 5.0,
+        });
+        circuit.parts.push(Part::Resistor {
+            a: 1,
+            b: 2,
+            ohms: 1000.0,
+        });
+        circuit.parts.push(Part::Resistor {
+            a: 2,
+            b: 0,
+            ohms: 1000.0,
+        });
         let schematic = Schematic::add_demo();
         let mut pcb = Pcb::new("placa", 100.0, 80.0);
         pcb.update_from_schematic(&schematic);
+        let drc = pcb.drc();
+        let scene = GameScene::demo();
+        let sel_node = scene
+            .nodes
+            .iter()
+            .find(|n| n.name == "player")
+            .map(|n| n.id);
         Dev {
-            tab: Tab::Schematic,
+            mode: Mode::Jogo,
+            game_view: GameView::TwoD,
+            placa_view: PlacaView::Placa,
+            bottom: BottomTab::Saida,
             motor: Motor::default(),
             light: crate::studios::light::LightTool::default(),
             folder: None,
+            folder_from_env: false,
             files: Vec::new(),
-            open: None,
-            text: String::new(),
-            saved: String::new(),
-            dirty: false,
+            listed_root: false,
+            buffers: Vec::new(),
+            active: 0,
             output: String::new(),
             running: None,
+            child: None,
+            paused: false,
             command: "cargo run".into(),
             schematic,
             pcb,
@@ -158,10 +357,12 @@ impl Default for Dev {
             sch_zoom: 1.0,
             pcb_tool: PcbTool::Select,
             sel_fp: None,
+            sel_track: None,
+            sel_pad: None,
             route_start: None,
             route_net: String::new(),
             pcb_layer: Layer::Top,
-            drc: Vec::new(),
+            drc,
             show_ratsnest: true,
             show_refs: true,
             show_grid: true,
@@ -174,8 +375,22 @@ impl Default for Dev {
             circuit,
             solution: None,
             circuit_error: None,
+            scene,
+            sel_node,
+            expanded: BTreeSet::new(),
+            palette_open: false,
+            palette_query: String::new(),
+            palette_sel: 0,
+            find_open: false,
+            find_query: String::new(),
+            find_at: 0,
+            find_jump: None,
+            editor_id: None,
+            anim_time: 0.0,
+            anim_playing: false,
             drag_comp: None,
             drag_fp: None,
+            drag_node: None,
             pcb_zoom: 1.0,
         }
     }
@@ -187,66 +402,197 @@ fn cfg_path(root: &Path) -> PathBuf {
 
 impl Dev {
     pub fn refresh(&mut self, root: &Path) {
-        let cfg: Cfg = std::fs::read_to_string(cfg_path(root)).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
-        if !cfg.folder.is_empty() {
-            let f = PathBuf::from(&cfg.folder);
-            if f.is_dir() {
-                self.folder = Some(f);
-                self.list_files();
+        let cfg: Cfg = std::fs::read_to_string(cfg_path(root))
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+        let mut folder = if cfg.folder.is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(&cfg.folder))
+        };
+        self.folder_from_env = false;
+        if let Ok(env) = std::env::var("TECHNE_DEV_FOLDER") {
+            let p = PathBuf::from(env);
+            if p.is_dir() {
+                folder = Some(p);
+                self.folder_from_env = true;
             }
+        }
+        self.folder = folder.filter(|f| f.is_dir());
+        if self.folder.is_some() {
+            self.list_files();
         }
         if !cfg.command.is_empty() {
             self.command = cfg.command;
         }
-        if let Ok(text) = std::fs::read_to_string(root.join(if cfg.schematic.is_empty() { "Dev/esquema.json" } else { &cfg.schematic })) {
-            if let Ok(s) = serde_json::from_str::<Schematic>(&text) { self.schematic = s; }
+        if let Ok(text) = std::fs::read_to_string(root.join(if cfg.schematic.is_empty() {
+            "Dev/esquema.json"
+        } else {
+            &cfg.schematic
+        })) {
+            if let Ok(s) = serde_json::from_str::<Schematic>(&text) {
+                self.schematic = s;
+            }
         }
-        if let Ok(text) = std::fs::read_to_string(root.join(if cfg.pcb.is_empty() { "Dev/placa.json" } else { &cfg.pcb })) {
+        if let Ok(text) = std::fs::read_to_string(root.join(if cfg.pcb.is_empty() {
+            "Dev/placa.json"
+        } else {
+            &cfg.pcb
+        })) {
             if let Ok(p) = serde_json::from_str::<Pcb>(&text) {
                 self.pcb = p;
-                self.pcb_rel = Some(if cfg.pcb.is_empty() { "Dev/placa.json".into() } else { cfg.pcb.clone() });
+                self.pcb_rel = Some(if cfg.pcb.is_empty() {
+                    "Dev/placa.json".into()
+                } else {
+                    cfg.pcb.clone()
+                });
             }
         } else if self.pcb.footprints.is_empty() {
             self.pcb.update_from_schematic(&self.schematic);
         }
         if let Ok(text) = std::fs::read_to_string(root.join("Dev/circuito.json")) {
-            if let Ok(c) = serde_json::from_str::<Circuit>(&text) { self.circuit = c; }
+            if let Ok(c) = serde_json::from_str::<Circuit>(&text) {
+                self.circuit = c;
+            }
         }
+        if let Ok(text) = std::fs::read_to_string(root.join("Dev/jogo.json")) {
+            if let Ok(s) = serde_json::from_str::<GameScene>(&text) {
+                if !s.nodes.is_empty() {
+                    self.scene = s;
+                }
+            }
+        }
+        self.scene.normalize();
+        self.sel_node = self.scene.selected_or_first(self.sel_node);
+        self.drc = self.pcb.drc();
         if self.solution.is_none() {
             self.solution = solve(&self.circuit).ok();
         }
+        self.mode = std::env::var("TECHNE_DEV_MODE")
+            .ok()
+            .and_then(|s| Mode::from_key(&s))
+            .or_else(|| Mode::from_key(&cfg.mode))
+            .unwrap_or(Mode::Jogo);
         if let Ok(t) = std::env::var("TECHNE_DEV_TAB") {
-            self.tab = match t.as_str() {
-                "placa" | "board" => Tab::Board,
-                "projeto" | "code" => Tab::Code,
-                "sim" | "simulacao" => Tab::Sim,
-                "motor" | "engine" => Tab::Motor,
-                "jogo" | "game" | "luz" | "light" => Tab::Game,
-                _ => Tab::Schematic,
-            };
-        } else if self.folder.is_none() {
-            self.tab = Tab::Schematic;
+            self.apply_legacy_tab(&t);
+        }
+        if let Ok(open) = std::env::var("TECHNE_DEV_OPEN") {
+            self.open_file(root, &open);
+        } else if self.mode == Mode::Codigo {
+            if let Some(rel) = self.selected_script() {
+                self.open_file(root, &rel);
+            }
+        }
+    }
+
+    /// The old `TECHNE_DEV_TAB` names still open the right workspace.
+    fn apply_legacy_tab(&mut self, t: &str) {
+        let t = t.trim().to_ascii_lowercase();
+        match t.as_str() {
+            "placa" | "board" | "pcb" => {
+                self.mode = Mode::Placa;
+                self.placa_view = PlacaView::Placa;
+            }
+            "esquema" | "schematic" | "sch" => {
+                self.mode = Mode::Placa;
+                self.placa_view = PlacaView::Esquema;
+            }
+            "biblioteca" | "library" | "lib" => {
+                self.mode = Mode::Placa;
+                self.placa_view = PlacaView::Biblioteca;
+            }
+            "sim" | "simulacao" => {
+                self.mode = Mode::Placa;
+                self.placa_view = PlacaView::Sim;
+            }
+            "projeto" | "code" | "codigo" => self.mode = Mode::Codigo,
+            "script" => {
+                self.mode = Mode::Codigo;
+            }
+            "motor" | "engine" => {
+                self.mode = Mode::Jogo;
+                self.game_view = GameView::ThreeD;
+            }
+            "luz" | "light" | "assetlib" | "assets" => {
+                self.mode = Mode::Jogo;
+                self.game_view = GameView::Assets;
+            }
+            "jogo" | "game" | "2d" => {
+                self.mode = Mode::Jogo;
+                self.game_view = GameView::TwoD;
+            }
+            _ => {}
         }
     }
 
     pub fn save(&mut self, root: &Path) {
         let cfg = Cfg {
-            folder: self.folder.as_ref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default(),
+            folder: if self.folder_from_env {
+                String::new()
+            } else {
+                self.folder
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_default()
+            },
             command: self.command.clone(),
             schematic: "Dev/esquema.json".into(),
-            pcb: self.pcb_rel.clone().unwrap_or_else(|| "Dev/placa.json".into()),
+            pcb: self
+                .pcb_rel
+                .clone()
+                .unwrap_or_else(|| "Dev/placa.json".into()),
+            mode: self.mode.key().into(),
         };
-        if let Some(dir) = cfg_path(root).parent() { let _ = std::fs::create_dir_all(dir); }
-        let _ = std::fs::write(cfg_path(root), serde_json::to_string_pretty(&cfg).unwrap_or_default());
+        if let Some(dir) = cfg_path(root).parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = std::fs::write(
+            cfg_path(root),
+            serde_json::to_string_pretty(&cfg).unwrap_or_default(),
+        );
         let _ = std::fs::create_dir_all(root.join("Dev"));
-        let _ = std::fs::write(root.join("Dev/esquema.json"), serde_json::to_string_pretty(&self.schematic).unwrap_or_default());
-        let _ = std::fs::write(root.join("Dev/circuito.json"), serde_json::to_string_pretty(&self.circuit).unwrap_or_default());
+        let _ = std::fs::write(
+            root.join("Dev/esquema.json"),
+            serde_json::to_string_pretty(&self.schematic).unwrap_or_default(),
+        );
+        let _ = std::fs::write(
+            root.join("Dev/circuito.json"),
+            serde_json::to_string_pretty(&self.circuit).unwrap_or_default(),
+        );
+        self.save_scene(root);
         if let Some(rel) = &self.pcb_rel {
             let _ = self.pcb.save(root, rel);
         } else {
             let rel = "Dev/placa.json";
-            if self.pcb.save(root, rel).is_ok() { self.pcb_rel = Some(rel.into()); }
+            if self.pcb.save(root, rel).is_ok() {
+                self.pcb_rel = Some(rel.into());
+            }
         }
+    }
+
+    fn save_scene(&mut self, root: &Path) {
+        let _ = std::fs::create_dir_all(root.join("Dev"));
+        let _ = std::fs::write(
+            root.join("Dev/jogo.json"),
+            serde_json::to_string_pretty(&self.scene).unwrap_or_default(),
+        );
+    }
+
+    fn reload_scene(&mut self, root: &Path) {
+        if let Ok(text) = std::fs::read_to_string(root.join("Dev/jogo.json")) {
+            if let Ok(s) = serde_json::from_str::<GameScene>(&text) {
+                if !s.nodes.is_empty() {
+                    self.scene = s;
+                    self.scene.normalize();
+                    self.sel_node = self.scene.selected_or_first(self.sel_node);
+                }
+            }
+        }
+    }
+
+    fn base<'a>(&'a self, root: &'a Path) -> &'a Path {
+        self.folder.as_deref().unwrap_or(root)
     }
 
     fn list_files(&mut self) {
@@ -256,65 +602,323 @@ impl Dev {
         walk(folder, folder, 0, &mut out);
         out.sort_by_key(|p| p.to_lowercase());
         self.files = out;
+        self.listed_root = true;
     }
 
-    fn open_file(&mut self, rel: &str) {
-        let Some(folder) = &self.folder else { return };
-        match std::fs::read_to_string(folder.join(rel)) {
-            Ok(text) => { self.open = Some(rel.into()); self.saved = text.clone(); self.text = text; self.dirty = false; }
-            Err(e) => self.status = Some(format!("Não consegui abrir {rel}: {e}")),
+    fn ensure_files(&mut self, root: &Path) {
+        if self.listed_root {
+            return;
+        }
+        self.files.clear();
+        if self.folder.is_some() {
+            self.list_files();
+        } else {
+            let mut out = Vec::new();
+            walk(root, root, 0, &mut out);
+            out.sort_by_key(|p| p.to_lowercase());
+            self.files = out;
+            self.listed_root = true;
         }
     }
 
-    fn save_file(&mut self) {
-        let (Some(folder), Some(rel)) = (&self.folder, &self.open) else { return };
-        match std::fs::write(folder.join(rel), &self.text) {
-            Ok(()) => { self.saved = self.text.clone(); self.dirty = false; self.status = Some(format!("{rel} salvo.")); }
-            Err(e) => self.status = Some(format!("Não consegui salvar: {e}")),
+    fn active_buffer(&self) -> Option<&Buffer> {
+        self.buffers.get(self.active)
+    }
+
+    fn open_file(&mut self, root: &Path, rel: &str) {
+        if let Some(i) = self.buffers.iter().position(|b| b.rel == rel) {
+            self.active = i;
+            return;
+        }
+        let path = self.base(root).join(rel);
+        match std::fs::read_to_string(&path) {
+            Ok(text) => {
+                self.buffers.push(Buffer::new(rel, text));
+                self.active = self.buffers.len() - 1;
+                if !self.files.iter().any(|f| f == rel) {
+                    self.files.push(rel.to_string());
+                    self.files.sort_by_key(|p| p.to_lowercase());
+                }
+                self.status = Some(format!("{rel} aberto."));
+            }
+            Err(e) => self.status = Some(format!("não consegui abrir {rel}: {e}")),
         }
     }
 
-    fn new_file(&mut self) {
+    fn save_active(&mut self, root: &Path) -> bool {
+        let active = self.active;
+        let Some(rel) = self.buffers.get(active).map(|b| b.rel.clone()) else {
+            return false;
+        };
+        let path = self.base(root).join(&rel);
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let written = {
+            let Some(buf) = self.buffers.get_mut(active) else {
+                return false;
+            };
+            match std::fs::write(&path, &buf.text) {
+                Ok(()) => {
+                    buf.mark_saved();
+                    true
+                }
+                Err(e) => {
+                    self.status = Some(format!("não consegui salvar: {e}"));
+                    false
+                }
+            }
+        };
+        if written {
+            if rel.starts_with("Dev/jogo/") {
+                self.save_scene(root);
+                self.reload_scene(root);
+                self.status = Some(format!("{rel} salvo · cena recarregada."));
+            } else {
+                self.status = Some(format!("{rel} salvo."));
+            }
+        }
+        written
+    }
+
+    fn close_active(&mut self) {
+        if self.buffers.is_empty() {
+            return;
+        }
+        self.buffers.remove(self.active);
+        if self.active >= self.buffers.len() {
+            self.active = self.buffers.len().saturating_sub(1);
+        }
+        self.find_jump = None;
+    }
+
+    fn new_file(&mut self, root: &Path) {
         let name = self.new_file.trim().to_string();
-        let Some(folder) = &self.folder else { return };
-        if name.is_empty() || name.contains("..") { return; }
-        let path = folder.join(&name);
-        if let Some(dir) = path.parent() { let _ = std::fs::create_dir_all(dir); }
-        if !path.exists() { if let Err(e) = std::fs::write(&path, "") { self.status = Some(format!("{e}")); return; } }
+        if name.is_empty() || name.contains("..") {
+            return;
+        }
+        let path = self.base(root).join(&name);
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        if !path.exists() {
+            if let Err(e) = std::fs::write(&path, "") {
+                self.status = Some(format!("{e}"));
+                return;
+            }
+        }
         self.list_files();
-        self.open_file(&name);
+        self.open_file(root, &name);
         self.new_file.clear();
     }
 
+    fn selected_script(&self) -> Option<String> {
+        let id = self.scene.selected_or_first(self.sel_node)?;
+        self.scene.node(id).and_then(|n| n.script.clone())
+    }
+
+    fn open_node_script(&mut self, root: &Path, id: u64) {
+        let Some(node) = self.scene.node(id).cloned() else {
+            return;
+        };
+        let Some(rel) = node.script.clone() else {
+            self.new_node_script(root, id);
+            return;
+        };
+        let path = self.base(root).join(&rel);
+        if !path.is_file() {
+            if let Some(dir) = path.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            let stub = script_stub(&node.name, node.kind);
+            if let Err(e) = std::fs::write(&path, stub) {
+                self.status = Some(format!("não consegui criar {rel}: {e}"));
+                return;
+            }
+        }
+        self.open_file(root, &rel);
+        self.mode = Mode::Codigo;
+        self.status = Some(format!("script de {} aberto.", node.name));
+    }
+
+    fn new_node_script(&mut self, root: &Path, id: u64) {
+        let Some(node) = self.scene.node(id).cloned() else {
+            return;
+        };
+        let stem = slug(&node.name);
+        let rel = format!("Dev/jogo/scripts/{stem}.gd");
+        let path = self.base(root).join(&rel);
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        if !path.exists() {
+            if let Err(e) = std::fs::write(&path, script_stub(&node.name, node.kind)) {
+                self.status = Some(format!("não consegui criar {rel}: {e}"));
+                return;
+            }
+        }
+        if let Some(n) = self.scene.node_mut(id) {
+            n.script = Some(rel.clone());
+        }
+        self.save_scene(root);
+        self.open_file(root, &rel);
+        self.mode = Mode::Codigo;
+        self.status = Some(format!("{rel} criado e aberto."));
+    }
+
+    fn pick_node_script(&mut self, root: &Path, id: u64) {
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("script", &["gd", "rs", "js"])
+            .pick_file()
+        else {
+            return;
+        };
+        let base = self.base(root).to_path_buf();
+        let rel = path
+            .strip_prefix(&base)
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_else(|_| path.to_string_lossy().into_owned());
+        if let Some(n) = self.scene.node_mut(id) {
+            n.script = Some(rel.clone());
+        }
+        self.save_scene(root);
+        self.status = Some(format!("script: {rel}"));
+    }
+
     fn run(&mut self) {
-        let Some(folder) = &self.folder else { self.status = Some("Abra uma pasta de projeto primeiro.".into()); return };
+        let Some(folder) = self.folder.clone() else {
+            self.status = Some("abra uma pasta de projeto primeiro.".into());
+            return;
+        };
+        self.run_in(folder);
+    }
+
+    fn run_in(&mut self, dir: PathBuf) {
         let cmd = self.command.clone();
-        if cmd.trim().is_empty() { return; }
+        if cmd.trim().is_empty() {
+            return;
+        }
+        self.stop();
         let (tx, rx) = mpsc::channel();
-        let dir = folder.clone();
         self.output.push_str(&format!("\n$ {cmd}\n"));
+        let shared: Arc<Mutex<Option<std::process::Child>>> = Arc::new(Mutex::new(None));
+        let child_slot = shared.clone();
+        let thread_cmd = cmd.clone();
         std::thread::spawn(move || {
-            let mut c = if cfg!(windows) { std::process::Command::new("cmd") } else { std::process::Command::new("sh") };
-            if cfg!(windows) { c.args(["/C", &cmd]); } else { c.args(["-c", &cmd]); }
-            c.current_dir(dir).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+            let mut c = if cfg!(windows) {
+                std::process::Command::new("cmd")
+            } else {
+                std::process::Command::new("sh")
+            };
+            if cfg!(windows) {
+                c.args(["/C", &thread_cmd]);
+            } else {
+                c.args(["-c", &thread_cmd]);
+            }
+            c.current_dir(dir)
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped());
             match c.spawn() {
                 Ok(mut child) => {
                     use std::io::Read as _;
-                    if let Some(out) = child.stdout.take() {
-                        let tx = tx.clone(); let mut out = out; let mut buf = [0u8; 4096];
-                        while let Ok(n) = out.read(&mut buf) { if n == 0 { break; } let _ = tx.send(String::from_utf8_lossy(&buf[..n]).into_owned()); }
+                    let out = child.stdout.take();
+                    let err = child.stderr.take();
+                    if let Ok(mut slot) = child_slot.lock() {
+                        *slot = Some(child);
                     }
-                    if let Some(mut err) = child.stderr.take() {
-                        let tx = tx.clone(); let mut buf = [0u8; 4096];
-                        while let Ok(n) = err.read(&mut buf) { if n == 0 { break; } let _ = tx.send(String::from_utf8_lossy(&buf[..n]).into_owned()); }
+                    let err_reader = err.map(|mut err| {
+                        let tx = tx.clone();
+                        std::thread::spawn(move || {
+                            let mut buf = [0u8; 4096];
+                            while let Ok(n) = err.read(&mut buf) {
+                                if n == 0 {
+                                    break;
+                                }
+                                let _ = tx.send(String::from_utf8_lossy(&buf[..n]).into_owned());
+                            }
+                        })
+                    });
+                    if let Some(mut out) = out {
+                        let tx = tx.clone();
+                        let mut buf = [0u8; 4096];
+                        while let Ok(n) = out.read(&mut buf) {
+                            if n == 0 {
+                                break;
+                            }
+                            let _ = tx.send(String::from_utf8_lossy(&buf[..n]).into_owned());
+                        }
                     }
-                    let code = child.wait().ok().and_then(|s| s.code());
-                    let _ = tx.send(format!("\n— fim ({}) —\n", code.map(|c| c.to_string()).unwrap_or_else(|| "?".into())));
+                    if let Some(handle) = err_reader {
+                        let _ = handle.join();
+                    }
+                    let code = child_slot
+                        .lock()
+                        .ok()
+                        .and_then(|mut slot| slot.as_mut().and_then(|c| c.wait().ok()))
+                        .and_then(|s| s.code());
+                    let _ = tx.send(format!(
+                        "\n— fim ({}) —\n",
+                        code.map(|c| c.to_string()).unwrap_or_else(|| "?".into())
+                    ));
                 }
-                Err(e) => { let _ = tx.send(format!("não consegui executar: {e}\n")); }
+                Err(e) => {
+                    let _ = tx.send(format!("não consegui executar: {e}\n"));
+                }
             }
         });
+        self.child = Some(shared);
+        self.paused = false;
         self.running = Some(rx);
+        self.status = Some(format!("rodando · {cmd}"));
+        self.bottom = BottomTab::Saida;
+    }
+
+    fn run_game(&mut self, root: &Path) {
+        if self.folder.is_some() {
+            self.run();
+        } else {
+            self.run_in(root.to_path_buf());
+        }
+    }
+
+    fn stop(&mut self) {
+        if let Some(shared) = &self.child {
+            if let Ok(mut slot) = shared.lock() {
+                if let Some(child) = slot.as_mut() {
+                    let _ = child.kill();
+                }
+            }
+        }
+        self.child = None;
+        self.paused = false;
+        self.status = Some("parado.".into());
+    }
+
+    fn toggle_pause(&mut self) {
+        let Some(shared) = &self.child else {
+            self.anim_playing = !self.anim_playing;
+            return;
+        };
+        let Ok(mut slot) = shared.lock() else { return };
+        let Some(child) = slot.as_mut() else { return };
+        let pid = child.id();
+        let signal = if self.paused { "-CONT" } else { "-STOP" };
+        #[cfg(unix)]
+        {
+            let _ = std::process::Command::new("kill")
+                .args([signal, &pid.to_string()])
+                .status();
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = signal;
+        }
+        self.paused = !self.paused;
+        self.status = Some(if self.paused {
+            "pausado.".into()
+        } else {
+            "seguindo.".into()
+        });
     }
 
     fn poll_run(&mut self, ctx: &egui::Context) {
@@ -324,54 +928,3396 @@ impl Dev {
             match rx.try_recv() {
                 Ok(s) => self.output.push_str(&s),
                 Err(mpsc::TryRecvError::Empty) => break,
-                Err(mpsc::TryRecvError::Disconnected) => { done = true; break; }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    done = true;
+                    break;
+                }
             }
         }
-        if done { self.running = None; } else { ctx.request_repaint_after(Duration::from_millis(150)); }
+        if done {
+            self.running = None;
+            self.child = None;
+        } else {
+            ctx.request_repaint_after(Duration::from_millis(150));
+        }
     }
 
     fn update_pcb(&mut self) {
         self.pcb.update_from_schematic(&self.schematic);
-        self.status = Some(format!("Placa atualizada: {} pegadas, {} pads.", self.pcb.footprints.len(), self.pcb.pad_worlds().len()));
+        self.status = Some(format!(
+            "placa atualizada: {} pegadas, {} pads.",
+            self.pcb.footprints.len(),
+            self.pcb.pad_worlds().len()
+        ));
     }
 
     fn drc(&mut self) {
         self.drc = self.pcb.drc();
-        let errors = self.drc.iter().filter(|e| e.error).count();
-        self.status = Some(format!("DRC: {} erros, {} avisos.", errors, self.drc.len() - errors));
+        let (errors, warnings) = drc_summary(&self.drc);
+        self.status = Some(format!("DRC: {errors} erros, {warnings} avisos."));
     }
 
     fn export_board(&mut self, root: &Path, kind: &str) {
-        let stem = self.pcb_rel.clone().unwrap_or_else(|| "Dev/placa.json".into());
+        let stem = self
+            .pcb_rel
+            .clone()
+            .unwrap_or_else(|| "Dev/placa.json".into());
         let stem = stem.trim_end_matches(".json");
         let (path, text) = match kind {
             "kicad" => (format!("{stem}.kicad_pcb"), self.pcb.to_kicad_pcb()),
             "svg" => (format!("{stem}.svg"), self.pcb.to_svg()),
             "gbr-top" => (format!("{stem}-F_Cu.gbr"), self.pcb.to_gerber(Layer::Top)),
-            _ => (format!("{stem}-B_Cu.gbr"), self.pcb.to_gerber(Layer::Bottom)),
+            _ => (
+                format!("{stem}-B_Cu.gbr"),
+                self.pcb.to_gerber(Layer::Bottom),
+            ),
         };
         let abs = root.join(&path);
-        if let Some(d) = abs.parent() { let _ = std::fs::create_dir_all(d); }
+        if let Some(d) = abs.parent() {
+            let _ = std::fs::create_dir_all(d);
+        }
         match std::fs::write(&abs, text) {
-            Ok(()) => self.status = Some(format!("Exportado: {path}")),
-            Err(e) => self.status = Some(format!("Não consegui exportar: {e}")),
+            Ok(()) => self.status = Some(format!("exportado: {path}")),
+            Err(e) => self.status = Some(format!("não consegui exportar: {e}")),
+        }
+    }
+
+    // ── jogo ────────────────────────────────────────────────────────────
+
+    fn jogo(&mut self, ui: &mut egui::Ui, root: &Path, p: Palette) {
+        let mut run = false;
+        let mut stop = false;
+        let mut pause = false;
+        ui.horizontal(|ui| {
+            ui.add_space(2.0);
+            let items = [("", "2d"), ("", "3d"), ("", "script"), ("", "assetlib")];
+            if let Some(i) = crate::kit::tabs(ui, &items, self.game_view.index(), p) {
+                self.game_view = GameView::from_index(i);
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.add_space(4.0);
+                if crate::kit::icon_button(ui, crate::icons::CIRCLE_STOP, "parar (f8)", false, p)
+                    .clicked()
+                {
+                    stop = true;
+                }
+                let pause_icon = if self.paused {
+                    crate::icons::PLAY
+                } else {
+                    crate::icons::PAUSE
+                };
+                if crate::kit::icon_button(ui, pause_icon, "pausar / seguir", false, p).clicked() {
+                    pause = true;
+                }
+                if crate::kit::icon_button(ui, crate::icons::PLAY, "rodar (f5)", false, p).clicked()
+                {
+                    run = true;
+                }
+                let name = self.scene.name.clone();
+                ui.label(
+                    egui::RichText::new(format!("cena · {name}"))
+                        .monospace()
+                        .size(9.5)
+                        .color(p.faint),
+                );
+            });
+        });
+        crate::kit::hairline(ui, p);
+
+        let full = fill_rect(ui);
+        let bottom_h = 168.0;
+        let body = egui::Rect::from_min_max(
+            full.min,
+            egui::pos2(full.max.x, (full.max.y - bottom_h).max(full.min.y + 180.0)),
+        );
+        let tree_w = 240.0;
+        let side_w = 268.0;
+        let tree = egui::Rect::from_min_max(body.min, egui::pos2(body.min.x + tree_w, body.max.y));
+        let side = egui::Rect::from_min_max(egui::pos2(body.max.x - side_w, body.min.y), body.max);
+        let center = egui::Rect::from_min_max(
+            egui::pos2(tree.max.x + 1.0, body.min.y),
+            egui::pos2(side.min.x - 1.0, body.max.y),
+        );
+        let bottom = egui::Rect::from_min_max(egui::pos2(full.min.x, body.max.y + 1.0), full.max);
+        ui.painter().vline(
+            tree.max.x,
+            body.y_range(),
+            egui::Stroke::new(1.0_f32, p.border),
+        );
+        ui.painter().vline(
+            side.min.x,
+            body.y_range(),
+            egui::Stroke::new(1.0_f32, p.border),
+        );
+        ui.painter().hline(
+            full.x_range(),
+            body.max.y,
+            egui::Stroke::new(1.0_f32, p.border),
+        );
+
+        ui.scope_builder(
+            egui::UiBuilder::new().max_rect(tree.shrink2(egui::vec2(6.0, 5.0))),
+            |ui| {
+                self.game_tree(ui, root, p);
+            },
+        );
+        ui.scope_builder(
+            egui::UiBuilder::new().max_rect(center.shrink2(egui::vec2(0.0, 0.0))),
+            |ui| match self.game_view {
+                GameView::TwoD => self.game_view2d(ui, root, p),
+                GameView::ThreeD => self.motor_ui(ui, root, p),
+                GameView::Script => self.game_scripts(ui, root, p),
+                GameView::Assets => self.assets(ui, root, p),
+            },
+        );
+        ui.scope_builder(
+            egui::UiBuilder::new().max_rect(side.shrink2(egui::vec2(8.0, 5.0))),
+            |ui| {
+                self.game_inspector(ui, root, p);
+            },
+        );
+        ui.scope_builder(
+            egui::UiBuilder::new().max_rect(bottom.shrink2(egui::vec2(8.0, 4.0))),
+            |ui| {
+                self.game_bottom(ui, root, p);
+            },
+        );
+
+        if run {
+            self.run_game(root);
+        }
+        if stop {
+            self.stop();
+        }
+        if pause {
+            self.toggle_pause();
+        }
+    }
+
+    fn game_tree(&mut self, ui: &mut egui::Ui, root: &Path, p: Palette) {
+        let mut add_kind: Option<NodeKind> = None;
+        let mut duplicate = false;
+        let mut delete = false;
+        ui.horizontal(|ui| {
+            crate::studios::chrome::panel_head(ui, Some(crate::icons::LIST_TREE), "cena", p);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if crate::kit::icon_button_sized(
+                    ui,
+                    crate::icons::TRASH_2,
+                    "apagar nó",
+                    false,
+                    p,
+                    22.0,
+                    12.0,
+                )
+                .clicked()
+                {
+                    delete = true;
+                }
+                if crate::kit::icon_button_sized(
+                    ui,
+                    crate::icons::COPY_PLUS,
+                    "duplicar nó",
+                    false,
+                    p,
+                    22.0,
+                    12.0,
+                )
+                .clicked()
+                {
+                    duplicate = true;
+                }
+                glyph_menu(ui, crate::icons::PLUS, "criar nó", p, |ui| {
+                    for k in NodeKind::ALL {
+                        if crate::kit::menu_item(ui, k.icon(), k.label(), p) {
+                            add_kind = Some(k);
+                            ui.close();
+                        }
+                    }
+                });
+            });
+        });
+        ui.label(
+            egui::RichText::new(format!(
+                "{} nós · {} scripts",
+                self.scene.nodes.len(),
+                self.scene.script_nodes().len()
+            ))
+            .monospace()
+            .size(9.5)
+            .color(p.faint),
+        );
+        ui.add_space(3.0);
+        let rows: Vec<(u64, usize, String, NodeKind, bool, bool)> = self
+            .scene
+            .ordered()
+            .into_iter()
+            .filter_map(|(id, depth)| {
+                self.scene.node(id).map(|n| {
+                    (
+                        id,
+                        depth,
+                        n.name.clone(),
+                        n.kind,
+                        n.visible,
+                        n.script.is_some(),
+                    )
+                })
+            })
+            .collect();
+        let mut select = None;
+        let mut ctx_dup = None;
+        let mut ctx_del = None;
+        let mut ctx_script = None;
+        egui::ScrollArea::vertical()
+            .id_salt("dev-game-tree")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                for (id, depth, name, kind, visible, has_script) in rows {
+                    let selected = self.sel_node == Some(id);
+                    let mut row = crate::kit::Row::new(&name)
+                        .icon(kind.icon())
+                        .depth(depth)
+                        .selected(selected)
+                        .dim(!visible);
+                    if has_script {
+                        row = row.trailing("script");
+                    }
+                    let r = row.show(ui, p);
+                    if r.clicked() {
+                        select = Some(id);
+                    }
+                    r.context_menu(|ui| {
+                        if has_script
+                            && crate::kit::menu_item(ui, crate::icons::CODE, "abrir script", p)
+                        {
+                            ctx_script = Some(id);
+                            ui.close();
+                        }
+                        if crate::kit::menu_item(ui, crate::icons::COPY_PLUS, "duplicar", p) {
+                            ctx_dup = Some(id);
+                            ui.close();
+                        }
+                        if crate::kit::menu_item(ui, crate::icons::TRASH_2, "apagar", p) {
+                            ctx_del = Some(id);
+                            ui.close();
+                        }
+                    });
+                }
+                if self.scene.nodes.is_empty() {
+                    ui.add_space(12.0);
+                    ui.label(
+                        egui::RichText::new("crie o primeiro nó no +")
+                            .size(11.0)
+                            .color(p.faint),
+                    );
+                }
+            });
+        if let Some(id) = select {
+            self.sel_node = Some(id);
+        }
+        if let Some(kind) = add_kind {
+            let parent = self.sel_node.filter(|id| self.scene.node(*id).is_some());
+            let id = self.scene.add(kind, parent);
+            self.sel_node = Some(id);
+            self.save_scene(root);
+        }
+        if duplicate {
+            if let Some(id) = self.sel_node {
+                if let Some(new_id) = self.scene.duplicate(id) {
+                    self.sel_node = Some(new_id);
+                    self.save_scene(root);
+                }
+            }
+        }
+        if delete {
+            if let Some(id) = self.sel_node {
+                self.scene.remove(id);
+                self.sel_node = self.scene.nodes.first().map(|n| n.id);
+                self.save_scene(root);
+            }
+        }
+        if let Some(id) = ctx_del {
+            self.scene.remove(id);
+            self.sel_node = self.scene.nodes.first().map(|n| n.id);
+            self.save_scene(root);
+        }
+        if let Some(id) = ctx_script {
+            self.open_node_script(root, id);
+        }
+    }
+
+    fn game_view2d(&mut self, ui: &mut egui::Ui, root: &Path, p: Palette) {
+        let rect = ui.available_rect_before_wrap();
+        ui.painter().rect_filled(rect, 0.0, p.code_bg);
+        let origin = egui::pos2(rect.center().x - 480.0, rect.center().y - 270.0);
+        let to_screen = |x: f32, y: f32| egui::pos2(origin.x + x, origin.y + y);
+        // grid and axes
+        let grid = egui::Color32::from_rgba_unmultiplied(
+            p.faint.r(),
+            p.faint.g(),
+            p.faint.b(),
+            if p.dark { 30 } else { 26 },
+        );
+        let mut gx = 0.0;
+        while gx <= 960.0 {
+            ui.painter().vline(
+                to_screen(gx, 0.0).x,
+                rect.y_range(),
+                egui::Stroke::new(0.6_f32, grid),
+            );
+            gx += 32.0;
+        }
+        let mut gy = 0.0;
+        while gy <= 540.0 {
+            ui.painter().hline(
+                rect.x_range(),
+                to_screen(0.0, gy).y,
+                egui::Stroke::new(0.6_f32, grid),
+            );
+            gy += 32.0;
+        }
+        ui.painter().line_segment(
+            [to_screen(0.0, 0.0), to_screen(960.0, 0.0)],
+            egui::Stroke::new(1.0_f32, p.border_strong),
+        );
+        ui.painter().line_segment(
+            [to_screen(0.0, 0.0), to_screen(0.0, 540.0)],
+            egui::Stroke::new(1.0_f32, p.border_strong),
+        );
+
+        let nodes: Vec<(u64, f32, f32, NodeKind, String, bool)> = self
+            .scene
+            .ordered()
+            .into_iter()
+            .filter_map(|(id, _)| {
+                self.scene.node(id).map(|n| {
+                    (
+                        id,
+                        self.scene.world_pos(id).0,
+                        self.scene.world_pos(id).1,
+                        n.kind,
+                        n.name.clone(),
+                        n.visible,
+                    )
+                })
+            })
+            .collect();
+        // parent lines
+        for (id, x, y, _, _, _) in &nodes {
+            if let Some(parent) = self.scene.node(*id).and_then(|n| n.parent) {
+                let (px, py) = self.scene.world_pos(parent);
+                ui.painter().line_segment(
+                    [to_screen(*x, *y), to_screen(px, py)],
+                    egui::Stroke::new(0.7_f32, p.faint),
+                );
+            }
+        }
+        // camera frame
+        if let Some((_, cx, cy, _, _, _)) = nodes
+            .iter()
+            .find(|(_, _, _, k, _, _)| *k == NodeKind::Camera)
+        {
+            let frame = egui::Rect::from_center_size(to_screen(*cx, *cy), egui::vec2(960.0, 540.0));
+            ui.painter().rect_stroke(
+                frame,
+                0.0,
+                egui::Stroke::new(1.0_f32, p.faint),
+                egui::StrokeKind::Inside,
+            );
+            ui.painter().text(
+                frame.left_top() + egui::vec2(6.0, 4.0),
+                egui::Align2::LEFT_TOP,
+                "câmera",
+                egui::FontId::proportional(9.0),
+                p.faint,
+            );
+        }
+        for (id, x, y, kind, name, visible) in &nodes {
+            if !visible {
+                continue;
+            }
+            let pos = to_screen(*x, *y);
+            let selected = self.sel_node == Some(*id);
+            let color = node_color(*kind, p);
+            match kind {
+                NodeKind::Sprite => {
+                    let r = egui::Rect::from_center_size(pos, egui::vec2(58.0, 72.0));
+                    ui.painter().rect_filled(r, 5.0, p.bg_secondary);
+                    ui.painter().rect_stroke(
+                        r,
+                        5.0,
+                        egui::Stroke::new(1.2_f32, if selected { p.accent_strong } else { color }),
+                        egui::StrokeKind::Inside,
+                    );
+                    ui.painter().text(
+                        r.center(),
+                        egui::Align2::CENTER_CENTER,
+                        crate::kit::icon(crate::icons::IMAGE, 18.0).text(),
+                        crate::kit::icon_font(18.0),
+                        color,
+                    );
+                }
+                NodeKind::Label => {
+                    ui.painter().text(
+                        pos,
+                        egui::Align2::LEFT_CENTER,
+                        name,
+                        egui::FontId::proportional(16.0),
+                        if selected { p.accent_strong } else { p.text },
+                    );
+                }
+                NodeKind::Camera => {
+                    ui.painter()
+                        .circle_stroke(pos, 12.0, egui::Stroke::new(1.2_f32, color));
+                    ui.painter().line_segment(
+                        [pos - egui::vec2(18.0, 0.0), pos + egui::vec2(18.0, 0.0)],
+                        egui::Stroke::new(1.0_f32, color),
+                    );
+                    ui.painter().line_segment(
+                        [pos - egui::vec2(0.0, 18.0), pos + egui::vec2(0.0, 18.0)],
+                        egui::Stroke::new(1.0_f32, color),
+                    );
+                }
+                NodeKind::Light => {
+                    ui.painter().circle_stroke(
+                        pos,
+                        30.0,
+                        egui::Stroke::new(1.0_f32, color.gamma_multiply(0.7)),
+                    );
+                    ui.painter().circle_filled(pos, 5.0, color);
+                    for i in 0..8 {
+                        let a = i as f32 * std::f32::consts::TAU / 8.0;
+                        let d = egui::vec2(a.cos(), a.sin());
+                        ui.painter().line_segment(
+                            [pos + d * 12.0, pos + d * 20.0],
+                            egui::Stroke::new(1.0_f32, color),
+                        );
+                    }
+                }
+                NodeKind::Collision => {
+                    let r = egui::Rect::from_center_size(pos, egui::vec2(44.0, 44.0));
+                    dashed_rect(ui.painter(), r, egui::Stroke::new(1.2_f32, color));
+                }
+                NodeKind::Area => {
+                    dashed_circle(ui.painter(), pos, 30.0, egui::Stroke::new(1.2_f32, color));
+                }
+                NodeKind::Audio => {
+                    ui.painter().text(
+                        pos,
+                        egui::Align2::CENTER_CENTER,
+                        crate::kit::icon(crate::icons::VOLUME_2, 18.0).text(),
+                        crate::kit::icon_font(18.0),
+                        color,
+                    );
+                }
+                NodeKind::Script => {
+                    ui.painter().text(
+                        pos,
+                        egui::Align2::CENTER_CENTER,
+                        crate::kit::icon(crate::icons::CODE, 16.0).text(),
+                        crate::kit::icon_font(16.0),
+                        color,
+                    );
+                }
+                NodeKind::Node2D => {
+                    let d = 8.0;
+                    ui.painter().add(egui::Shape::convex_polygon(
+                        vec![
+                            pos + egui::vec2(0.0, -d),
+                            pos + egui::vec2(d, 0.0),
+                            pos + egui::vec2(0.0, d),
+                            pos + egui::vec2(-d, 0.0),
+                        ],
+                        Color32::TRANSPARENT,
+                        egui::Stroke::new(1.2_f32, color),
+                    ));
+                }
+            }
+            let label_pos =
+                pos + egui::vec2(0.0, if *kind == NodeKind::Label { 14.0 } else { 36.0 });
+            ui.painter().text(
+                label_pos,
+                egui::Align2::CENTER_TOP,
+                name,
+                egui::FontId::proportional(10.0),
+                if selected { p.accent_strong } else { p.muted },
+            );
+            if selected {
+                ui.painter()
+                    .circle_stroke(pos, 3.0, egui::Stroke::new(1.0_f32, p.accent_strong));
+            }
+        }
+
+        let resp = ui.interact(
+            rect,
+            egui::Id::new("dev-game-2d"),
+            egui::Sense::click_and_drag(),
+        );
+        if let Some(pos) = resp.interact_pointer_pos() {
+            let mut hit = None;
+            for (id, x, y, kind, _, visible) in nodes.iter().rev() {
+                if !visible {
+                    continue;
+                }
+                let c = to_screen(*x, *y);
+                let size = match kind {
+                    NodeKind::Sprite => egui::vec2(58.0, 72.0),
+                    NodeKind::Label => egui::vec2(90.0, 22.0),
+                    NodeKind::Camera | NodeKind::Light | NodeKind::Area => egui::vec2(60.0, 60.0),
+                    _ => egui::vec2(44.0, 44.0),
+                };
+                if egui::Rect::from_center_size(c, size)
+                    .expand(4.0)
+                    .contains(pos)
+                {
+                    hit = Some(*id);
+                    break;
+                }
+            }
+            if resp.clicked() {
+                if let Some(id) = hit {
+                    self.sel_node = Some(id);
+                }
+            }
+            if resp.drag_started() {
+                if let Some(id) = hit {
+                    self.sel_node = Some(id);
+                    if let Some(n) = self.scene.node(id) {
+                        self.drag_node = Some((id, pos, n.x, n.y));
+                    }
+                }
+            }
+            if resp.dragged() {
+                if let Some((id, start, ox, oy)) = self.drag_node {
+                    let d = pos - start;
+                    if let Some(n) = self.scene.node_mut(id) {
+                        n.x = snap(ox + d.x, 4.0);
+                        n.y = snap(oy + d.y, 4.0);
+                    }
+                }
+            }
+            if resp.drag_stopped() {
+                if self.drag_node.take().is_some() {
+                    self.save_scene(root);
+                }
+            }
+        }
+        let hint = self
+            .sel_node
+            .and_then(|id| self.scene.node(id))
+            .map(|n| {
+                format!(
+                    "{} · {} · x {:.0}  y {:.0}",
+                    n.name,
+                    n.kind.label(),
+                    n.x,
+                    n.y
+                )
+            })
+            .unwrap_or_else(|| "cena vazia".into());
+        ui.painter().text(
+            rect.left_bottom() + egui::vec2(8.0, -24.0),
+            egui::Align2::LEFT_BOTTOM,
+            hint,
+            egui::FontId::monospace(9.5),
+            p.faint,
+        );
+    }
+
+    fn game_scripts(&mut self, ui: &mut egui::Ui, root: &Path, p: Palette) {
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            crate::studios::chrome::panel_head(ui, Some(crate::icons::CODE), "scripts do jogo", p);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(
+                    egui::RichText::new("salvar recarrega a cena")
+                        .size(9.5)
+                        .color(p.faint),
+                );
+            });
+        });
+        ui.add_space(4.0);
+        let scripts: Vec<(u64, String, String)> = self
+            .scene
+            .ordered()
+            .into_iter()
+            .filter_map(|(id, _)| {
+                self.scene
+                    .node(id)
+                    .and_then(|n| n.script.clone().map(|s| (id, n.name.clone(), s)))
+            })
+            .collect();
+        let mut open = None;
+        if scripts.is_empty() {
+            ui.label(
+                egui::RichText::new("nenhum nó tem script. no inspetor, use novo script.")
+                    .size(11.0)
+                    .color(p.faint),
+            );
+            return;
+        }
+        egui::ScrollArea::vertical()
+            .id_salt("dev-game-scripts")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                for (id, name, rel) in &scripts {
+                    let exists = self.base(root).join(rel).is_file();
+                    let r = crate::kit::Row::new(name)
+                        .icon(crate::icons::FILE_TEXT)
+                        .selected(self.sel_node == Some(*id))
+                        .trailing(if exists {
+                            rel.clone()
+                        } else {
+                            format!("{rel} · novo")
+                        })
+                        .show(ui, p);
+                    if r.clicked() {
+                        self.sel_node = Some(*id);
+                    }
+                    if r.double_clicked() {
+                        open = Some(*id);
+                    }
+                }
+            });
+        ui.add_space(6.0);
+        if crate::kit::primary(ui, "abrir script no editor", p).clicked() {
+            if let Some(id) = self.sel_node {
+                open = Some(id);
+            }
+        }
+        if let Some(id) = open {
+            self.open_node_script(root, id);
+        }
+    }
+
+    fn game_inspector(&mut self, ui: &mut egui::Ui, root: &Path, p: Palette) {
+        crate::studios::chrome::panel_head(ui, Some(crate::icons::TARGET), "inspetor", p);
+        let Some(id) = self.scene.selected_or_first(self.sel_node) else {
+            ui.label(
+                egui::RichText::new("selecione um nó na árvore")
+                    .size(11.0)
+                    .color(p.faint),
+            );
+            return;
+        };
+        self.sel_node = Some(id);
+        let parent_name = self
+            .scene
+            .node(id)
+            .and_then(|n| n.parent)
+            .and_then(|pid| self.scene.node(pid))
+            .map(|x| x.name.clone())
+            .unwrap_or_else(|| "raiz".into());
+        let mut open_script = false;
+        let mut new_script = false;
+        let mut pick_script = false;
+        let mut duplicate = false;
+        let mut delete = false;
+        if let Some(n) = self.scene.node_mut(id) {
+            ui.add_space(2.0);
+            ui.horizontal(|ui| {
+                ui.label(crate::kit::icon(n.kind.icon(), 13.0).color(p.muted));
+                ui.label(
+                    egui::RichText::new(n.kind.label())
+                        .size(11.0)
+                        .color(p.faint),
+                );
+            });
+            ui.add_space(2.0);
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("nome").size(10.0).color(p.faint));
+                ui.add(egui::TextEdit::singleline(&mut n.name).desired_width(150.0));
+            });
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("pai").size(10.0).color(p.faint));
+                ui.label(egui::RichText::new(&parent_name).size(10.5).color(p.muted));
+            });
+            ui.add_space(4.0);
+            crate::kit::section(ui, "transform", p);
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("x").size(10.0).color(p.faint));
+                ui.add(egui::DragValue::new(&mut n.x).speed(1.0));
+                ui.label(egui::RichText::new("y").size(10.0).color(p.faint));
+                ui.add(egui::DragValue::new(&mut n.y).speed(1.0));
+            });
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("rot").size(10.0).color(p.faint));
+                ui.add(egui::DragValue::new(&mut n.rotation).speed(1.0).suffix("°"));
+                ui.label(egui::RichText::new("esc").size(10.0).color(p.faint));
+                ui.add(
+                    egui::DragValue::new(&mut n.scale)
+                        .speed(0.01)
+                        .range(0.05..=8.0),
+                );
+            });
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("visível").size(10.0).color(p.faint));
+                crate::kit::toggle(ui, &mut n.visible, p);
+            });
+            ui.add_space(4.0);
+            crate::kit::section(ui, "script", p);
+            let script = n.script.clone();
+            if let Some(rel) = script {
+                ui.label(
+                    egui::RichText::new(&rel)
+                        .monospace()
+                        .size(9.5)
+                        .color(p.muted),
+                );
+                ui.horizontal(|ui| {
+                    if crate::kit::quiet(ui, Some(crate::icons::CODE), "abrir script", p).clicked()
+                    {
+                        open_script = true;
+                    }
+                    if crate::kit::quiet(ui, Some(crate::icons::X), "remover", p).clicked() {
+                        n.script = None;
+                    }
+                });
+            } else {
+                ui.label(egui::RichText::new("sem script").size(10.5).color(p.faint));
+                if crate::kit::quiet(ui, Some(crate::icons::FILE_PLUS), "novo script", p).clicked()
+                {
+                    new_script = true;
+                }
+            }
+            if crate::kit::quiet(ui, Some(crate::icons::FOLDER_OPEN), "escolher arquivo…", p)
+                .clicked()
+            {
+                pick_script = true;
+            }
+        }
+        ui.add_space(8.0);
+        crate::kit::section(ui, "nó", p);
+        ui.horizontal(|ui| {
+            if crate::kit::quiet(ui, Some(crate::icons::COPY_PLUS), "duplicar", p).clicked() {
+                duplicate = true;
+            }
+            if crate::kit::quiet(ui, Some(crate::icons::TRASH_2), "apagar", p).clicked() {
+                delete = true;
+            }
+        });
+        if let Some(msg) = &self.status {
+            ui.add_space(6.0);
+            ui.label(egui::RichText::new(msg).size(9.5).color(p.faint));
+        }
+        if open_script {
+            self.open_node_script(root, id);
+        }
+        if new_script {
+            self.new_node_script(root, id);
+        }
+        if pick_script {
+            self.pick_node_script(root, id);
+        }
+        if duplicate {
+            if let Some(new_id) = self.scene.duplicate(id) {
+                self.sel_node = Some(new_id);
+                self.save_scene(root);
+            }
+        }
+        if delete {
+            self.scene.remove(id);
+            self.sel_node = self.scene.nodes.first().map(|n| n.id);
+            self.save_scene(root);
+        }
+    }
+
+    fn game_bottom(&mut self, ui: &mut egui::Ui, root: &Path, p: Palette) {
+        ui.horizontal(|ui| {
+            ui.add_space(2.0);
+            if crate::kit::chip(ui, None, "saída", self.bottom == BottomTab::Saida, p).clicked() {
+                self.bottom = BottomTab::Saida;
+            }
+            if crate::kit::chip(
+                ui,
+                None,
+                "depuração",
+                self.bottom == BottomTab::Depuracao,
+                p,
+            )
+            .clicked()
+            {
+                self.bottom = BottomTab::Depuracao;
+            }
+            if crate::kit::chip(ui, None, "animação", self.bottom == BottomTab::Animacao, p)
+                .clicked()
+            {
+                self.bottom = BottomTab::Animacao;
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let state = if self.running.is_some() {
+                    if self.paused {
+                        "pausado"
+                    } else {
+                        "rodando"
+                    }
+                } else {
+                    "parado"
+                };
+                ui.label(egui::RichText::new(state).monospace().size(9.5).color(
+                    if self.running.is_some() {
+                        p.accent_strong
+                    } else {
+                        p.faint
+                    },
+                ));
+                if crate::kit::quiet(ui, Some(crate::icons::TRASH_2), "limpar", p).clicked() {
+                    self.output.clear();
+                }
+            });
+        });
+        crate::kit::hairline(ui, p);
+        match self.bottom {
+            BottomTab::Saida => {
+                if self.output.is_empty() {
+                    ui.add_space(8.0);
+                    ui.label(
+                        egui::RichText::new(
+                            "a saída do jogo aparece aqui. play roda o comando do projeto.",
+                        )
+                        .size(10.5)
+                        .color(p.faint),
+                    );
+                } else {
+                    egui::ScrollArea::vertical()
+                        .id_salt("dev-game-out")
+                        .stick_to_bottom(true)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(&self.output)
+                                        .monospace()
+                                        .size(10.0)
+                                        .color(p.text),
+                                )
+                                .wrap(),
+                            );
+                        });
+                }
+            }
+            BottomTab::Depuracao => {
+                let mut lines = self.scene.warnings();
+                for (id, rel) in self.scene.script_nodes() {
+                    if !self.base(root).join(&rel).is_file() {
+                        let name = self
+                            .scene
+                            .node(id)
+                            .map(|n| n.name.clone())
+                            .unwrap_or_else(|| id.to_string());
+                        lines.push(format!("{name}: script ainda não existe ({rel})"));
+                    }
+                }
+                egui::ScrollArea::vertical()
+                    .id_salt("dev-game-debug")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        if lines.is_empty() {
+                            ui.label(
+                                egui::RichText::new("nenhum aviso. a cena está consistente.")
+                                    .size(10.5)
+                                    .color(p.faint),
+                            );
+                        }
+                        for l in lines {
+                            ui.label(
+                                egui::RichText::new(format!("· {l}"))
+                                    .size(10.0)
+                                    .color(p.muted),
+                            );
+                        }
+                        ui.add_space(4.0);
+                        if let Some(id) = self.sel_node.and_then(|id| self.scene.node(id)) {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "seleção: {} ({}) · pai {}",
+                                    id.name,
+                                    id.kind.label(),
+                                    id.parent
+                                        .map(|p| p.to_string())
+                                        .unwrap_or_else(|| "—".into())
+                                ))
+                                .monospace()
+                                .size(9.5)
+                                .color(p.faint),
+                            );
+                        }
+                    });
+            }
+            BottomTab::Animacao => {
+                if self.anim_playing {
+                    self.anim_time = (self.anim_time + ui.ctx().input(|i| i.stable_dt)).min(8.0);
+                    if self.anim_time >= 8.0 {
+                        self.anim_time = 0.0;
+                    }
+                    ui.ctx().request_repaint();
+                }
+                ui.horizontal(|ui| {
+                    if crate::kit::icon_button(
+                        ui,
+                        if self.anim_playing {
+                            crate::icons::PAUSE
+                        } else {
+                            crate::icons::PLAY
+                        },
+                        "tocar animação",
+                        false,
+                        p,
+                    )
+                    .clicked()
+                    {
+                        self.anim_playing = !self.anim_playing;
+                    }
+                    ui.add(
+                        egui::Slider::new(&mut self.anim_time, 0.0..=8.0)
+                            .text("s")
+                            .trailing_fill(true),
+                    );
+                    ui.label(
+                        egui::RichText::new(format!("{:.2} s", self.anim_time))
+                            .monospace()
+                            .size(9.5)
+                            .color(p.faint),
+                    );
+                });
+                let rect = egui::Rect::from_min_size(
+                    ui.cursor().min,
+                    egui::vec2(ui.available_width(), 34.0),
+                );
+                ui.allocate_rect(rect, egui::Sense::hover());
+                ui.painter().rect_filled(rect, 3.0, p.bg_secondary);
+                for i in 0..=8 {
+                    let x = rect.left() + rect.width() * i as f32 / 8.0;
+                    ui.painter()
+                        .vline(x, rect.y_range(), egui::Stroke::new(0.7_f32, p.border));
+                    ui.painter().text(
+                        egui::pos2(x + 3.0, rect.top() + 2.0),
+                        egui::Align2::LEFT_TOP,
+                        format!("{i}s"),
+                        egui::FontId::monospace(8.5),
+                        p.faint,
+                    );
+                }
+                let x = rect.left() + rect.width() * self.anim_time / 8.0;
+                ui.painter().vline(
+                    x,
+                    rect.y_range(),
+                    egui::Stroke::new(1.2_f32, p.accent_strong),
+                );
+                ui.painter().text(
+                    rect.left_center() + egui::vec2(6.0, 0.0),
+                    egui::Align2::LEFT_CENTER,
+                    "transform · sem chaves",
+                    egui::FontId::monospace(9.0),
+                    p.faint,
+                );
+            }
+        }
+    }
+
+    // ── código ──────────────────────────────────────────────────────────
+
+    fn codigo(&mut self, ui: &mut egui::Ui, root: &Path, p: Palette) {
+        self.ensure_files(root);
+        let mut open_palette = false;
+        let mut open_find = false;
+        let mut save = false;
+        ui.input_mut(|i| {
+            let shift_cmd = egui::Modifiers {
+                command: true,
+                shift: true,
+                ..Default::default()
+            };
+            let shift_ctrl = egui::Modifiers {
+                ctrl: true,
+                shift: true,
+                ..Default::default()
+            };
+            let cmd = egui::Modifiers::COMMAND;
+            let ctrl = egui::Modifiers {
+                ctrl: true,
+                ..Default::default()
+            };
+            open_palette =
+                i.consume_key(shift_cmd, egui::Key::P) || i.consume_key(shift_ctrl, egui::Key::P);
+            open_find = i.consume_key(cmd, egui::Key::F) || i.consume_key(ctrl, egui::Key::F);
+            save = i.consume_key(cmd, egui::Key::S) || i.consume_key(ctrl, egui::Key::S);
+        });
+        if open_palette {
+            self.palette_open = true;
+            self.palette_query.clear();
+            self.palette_sel = 0;
+        }
+        if open_find {
+            self.find_open = true;
+        }
+        if save {
+            self.save_active(root);
+        }
+
+        let mut pick_folder = false;
+        ui.horizontal(|ui| {
+            ui.add_space(2.0);
+            if crate::kit::icon_button(
+                ui,
+                crate::icons::FOLDER_OPEN,
+                "abrir pasta do projeto",
+                false,
+                p,
+            )
+            .clicked()
+            {
+                pick_folder = true;
+            }
+            let name = self
+                .folder
+                .as_ref()
+                .and_then(|f| f.file_name())
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "cofre".into());
+            ui.label(
+                egui::RichText::new(name)
+                    .font(crate::kit::medium(12.0))
+                    .color(p.text),
+            );
+            ui.label(egui::RichText::new("projeto").size(9.5).color(p.faint));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.add_space(4.0);
+                if crate::kit::quiet(ui, Some(crate::icons::PLAY), "rodar", p).clicked() {
+                    self.run_game(root);
+                }
+                if crate::kit::quiet(ui, Some(crate::icons::SAVE), "salvar", p).clicked() {
+                    self.save_active(root);
+                }
+                if crate::kit::quiet(ui, Some(crate::icons::COMMAND), "comandos", p).clicked() {
+                    self.palette_open = true;
+                    self.palette_query.clear();
+                    self.palette_sel = 0;
+                }
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.command)
+                        .desired_width(140.0)
+                        .font(egui::TextStyle::Monospace),
+                );
+            });
+        });
+        crate::kit::hairline(ui, p);
+        if pick_folder {
+            if let Some(dir) = rfd::FileDialog::new()
+                .set_title("Abrir pasta do projeto")
+                .pick_folder()
+            {
+                self.folder = Some(dir);
+                self.folder_from_env = false;
+                self.buffers.clear();
+                self.active = 0;
+                self.files.clear();
+                self.list_files();
+                self.save(root);
+                self.status = Some("pasta do projeto aberta.".into());
+            }
+        }
+
+        let full = fill_rect(ui);
+        let left_w = 248.0;
+        let left = egui::Rect::from_min_max(full.min, egui::pos2(full.min.x + left_w, full.max.y));
+        let right = egui::Rect::from_min_max(egui::pos2(left.max.x + 1.0, full.min.y), full.max);
+        ui.painter().vline(
+            left.max.x,
+            full.y_range(),
+            egui::Stroke::new(1.0_f32, p.border),
+        );
+
+        // file tree
+        ui.scope_builder(
+            egui::UiBuilder::new().max_rect(left.shrink2(egui::vec2(6.0, 4.0))),
+            |ui| {
+                ui.horizontal(|ui| {
+                    crate::studios::chrome::panel_head(
+                        ui,
+                        Some(crate::icons::FILES),
+                        "arquivos",
+                        p,
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            egui::RichText::new(format!("{}", self.files.len()))
+                                .monospace()
+                                .size(9.5)
+                                .color(p.faint),
+                        );
+                    });
+                });
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.new_file)
+                            .hint_text("novo arquivo")
+                            .desired_width(130.0),
+                    );
+                    if crate::kit::quiet(ui, Some(crate::icons::FILE_PLUS), "criar", p).clicked() {
+                        self.new_file(root);
+                    }
+                });
+                let rows = text::tree_rows(&self.files, &self.expanded);
+                let mut open = None;
+                let mut toggle = None;
+                egui::ScrollArea::vertical()
+                    .id_salt("dev-code-tree")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        for row in rows {
+                            let selected = self
+                                .buffers
+                                .get(self.active)
+                                .map(|b| b.rel == row.path)
+                                .unwrap_or(false);
+                            let r = if row.dir {
+                                crate::kit::Row::new(&row.name)
+                                    .depth(row.depth)
+                                    .chevron(row.open)
+                                    .selected(false)
+                                    .show(ui, p)
+                            } else {
+                                crate::kit::Row::new(&row.name)
+                                    .depth(row.depth)
+                                    .icon(file_icon(&row.path))
+                                    .selected(selected)
+                                    .show(ui, p)
+                            };
+                            if r.clicked() {
+                                if row.dir {
+                                    toggle = Some(row.path.clone());
+                                } else {
+                                    open = Some(row.path.clone());
+                                }
+                            }
+                        }
+                        if self.files.is_empty() {
+                            ui.add_space(10.0);
+                            ui.label(
+                                egui::RichText::new("nenhum arquivo. abra uma pasta.")
+                                    .size(10.5)
+                                    .color(p.faint),
+                            );
+                        }
+                    });
+                if let Some(path) = toggle {
+                    if !self.expanded.remove(&path) {
+                        self.expanded.insert(path);
+                    }
+                }
+                if let Some(path) = open {
+                    self.open_file(root, &path);
+                }
+            },
+        );
+
+        // tabs, breadcrumbs, find and editor
+        ui.scope_builder(egui::UiBuilder::new().max_rect(right.shrink2(egui::vec2(4.0, 4.0))), |ui| {
+            let tabs: Vec<(String, bool)> = self.buffers.iter().map(|b| (b.rel.rsplit('/').next().unwrap_or(&b.rel).to_string(), b.dirty())).collect();
+            let mut select = None;
+            let mut close = None;
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 3.0;
+                for (i, (name, dirty)) in tabs.iter().enumerate() {
+                    let on = i == self.active;
+                    let label = if *dirty { format!("{name} ·") } else { name.clone() };
+                    if crate::kit::chip(ui, None, &label, on, p).clicked() {
+                        select = Some(i);
+                    }
+                    if crate::kit::icon_button_sized(ui, crate::icons::X, "fechar", false, p, 16.0, 10.0).clicked() {
+                        close = Some(i);
+                    }
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if let Some(b) = self.buffers.get(self.active) {
+                        ui.label(egui::RichText::new(Lang::from_path(&b.rel).label()).monospace().size(9.0).color(p.faint));
+                    }
+                });
+            });
+            if let Some(i) = select {
+                self.active = i;
+            }
+            if let Some(i) = close {
+                self.active = i;
+                self.close_active();
+            }
+            let Some(buf) = self.buffers.get(self.active) else {
+                ui.add_space(ui.available_height() * 0.22);
+                ui.vertical_centered(|ui| {
+                    ui.label(crate::kit::icon(crate::icons::CODE, 34.0).color(p.faint));
+                    ui.add_space(10.0);
+                    ui.label(egui::RichText::new("abra um arquivo à esquerda").font(crate::kit::medium(16.0)).color(p.text));
+                    ui.add_space(4.0);
+                    ui.label(egui::RichText::new("o código do jogo abre aqui; o nó com script tem abrir script no inspetor.").size(11.0).color(p.muted));
+                });
+                return;
+            };
+            let rel = buf.rel.clone();
+            let parts: Vec<&str> = rel.split('/').collect();
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 3.0;
+                for (i, part) in parts.iter().enumerate() {
+                    if i > 0 {
+                        ui.label(crate::kit::icon(crate::icons::CHEVRON_RIGHT, 9.0).color(p.faint));
+                    }
+                    ui.label(egui::RichText::new(*part).size(10.5).color(if i + 1 == parts.len() { p.text } else { p.faint }));
+                }
+                if buf.dirty() {
+                    ui.label(egui::RichText::new("· modificado").size(9.5).color(p.accent_strong));
+                }
+            });
+            // find bar
+            if self.find_open {
+                let mut next = false;
+                let mut prev = false;
+                let mut close_find = false;
+                ui.horizontal(|ui| {
+                    let r = crate::kit::search_field(ui, &mut self.find_query, "buscar no arquivo", p);
+                    if r.changed() {
+                        self.find_at = 0;
+                        self.find_jump = text::find_all(&buf.text, &self.find_query).first().copied();
+                    }
+                    if crate::kit::icon_button_sized(ui, crate::icons::CHEVRON_UP, "anterior", false, p, 22.0, 12.0).clicked() {
+                        prev = true;
+                    }
+                    if crate::kit::icon_button_sized(ui, crate::icons::CHEVRON_DOWN, "próxima", false, p, 22.0, 12.0).clicked() {
+                        next = true;
+                    }
+                    let count = text::find_all(&buf.text, &self.find_query).len();
+                    ui.label(egui::RichText::new(if self.find_query.is_empty() { "0".into() } else { format!("{}/{}", if count == 0 { 0 } else { self.find_at + 1 }, count) }).monospace().size(9.5).color(p.faint));
+                    if crate::kit::icon_button_sized(ui, crate::icons::X, "fechar busca", false, p, 22.0, 12.0).clicked() {
+                        close_find = true;
+                    }
+                });
+                let matches = text::find_all(&buf.text, &self.find_query);
+                if (next || prev) && !matches.is_empty() {
+                    let n = matches.len();
+                    self.find_at = if next { (self.find_at + 1) % n } else { (self.find_at + n - 1) % n };
+                    self.find_jump = Some(matches[self.find_at]);
+                }
+                if close_find {
+                    self.find_open = false;
+                    self.find_query.clear();
+                }
+            }
+            ui.add_space(2.0);
+            let line_count = buf.text.split('\n').count().max(1);
+            let digits = line_count.to_string().len().max(2);
+            let numbers: String = (1..=line_count).map(|i| format!("{i:>digits$}", digits = digits)).collect::<Vec<_>>().join("\n");
+            let changed = text::changed_lines(&buf.text, &buf.saved);
+            let lang = Lang::from_path(&buf.rel);
+            let max_chars = buf.text.split('\n').map(|l| l.chars().count()).max().unwrap_or(0).min(400).max(40);
+            let char_w = ui.fonts_mut(|f| f.layout_no_wrap("m".repeat(max_chars), egui::FontId::monospace(12.0), egui::Color32::WHITE).size().x);
+            let editor_w = (char_w + 30.0).max(ui.available_width());
+            let mut jump = self.find_jump.take();
+            let mut new_id = None;
+            let mut diff_job = egui::text::LayoutJob::default();
+            let mono = egui::FontId::monospace(12.0);
+            for (i, c) in changed.iter().enumerate() {
+                diff_job.append(if *c { "▎" } else { " " }, 0.0, egui::TextFormat { font_id: mono.clone(), color: if *c { p.accent_strong } else { egui::Color32::TRANSPARENT }, ..Default::default() });
+                if i + 1 < changed.len() {
+                    diff_job.append("\n", 0.0, egui::TextFormat { font_id: mono.clone(), color: egui::Color32::TRANSPARENT, ..Default::default() });
+                }
+            }
+            let editor_h = (ui.available_height() - if self.output.is_empty() { 0.0 } else { 112.0 }).max(100.0);
+            egui::ScrollArea::both().id_salt(("dev-code-scroll", self.active)).auto_shrink([false, false]).max_height(editor_h).show(ui, |ui| {
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.add(egui::Label::new(diff_job).selectable(false));
+                    ui.add(egui::Label::new(egui::RichText::new(numbers).font(egui::FontId::monospace(12.0)).color(p.faint)).selectable(false));
+                    let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, _wrap: f32| {
+                        let mut job = text::highlight(buf.as_str(), lang, p);
+                        job.wrap.max_width = f32::INFINITY;
+                        ui.fonts_mut(|f| f.layout_job(job))
+                    };
+                    let resp = ui.add(
+                        egui::TextEdit::multiline(&mut self.buffers[self.active].text)
+                            .code_editor()
+                            .frame(egui::Frame::NONE)
+                            .id_salt("dev-code-editor")
+                            .desired_width(editor_w)
+                            .desired_rows(line_count)
+                            .layouter(&mut layouter),
+                    );
+                    new_id = Some(resp.id);
+                });
+            });
+            if let Some(id) = new_id {
+                self.editor_id = Some(id);
+            }
+            if let Some((s, e)) = jump.take() {
+                if let Some(id) = new_id.or(self.editor_id) {
+                    let mut state = egui::text_edit::TextEditState::load(ui.ctx(), id).unwrap_or_default();
+                    state.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(s), egui::text::CCursor::new(e))));
+                    state.store(ui.ctx(), id);
+                    ui.ctx().memory_mut(|m| m.request_focus(id));
+                }
+            }
+            if !self.output.is_empty() {
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("saída").font(crate::kit::medium(10.5)).color(p.text));
+                    if crate::kit::quiet(ui, Some(crate::icons::TRASH_2), "limpar", p).clicked() {
+                        self.output.clear();
+                    }
+                });
+                egui::ScrollArea::vertical().id_salt("dev-code-out").stick_to_bottom(true).max_height(96.0).show(ui, |ui| {
+                    ui.add(egui::Label::new(egui::RichText::new(&self.output).monospace().size(10.0).color(p.muted)).wrap());
+                });
+            }
+        });
+
+        if self.palette_open {
+            self.palette_ui(ui.ctx(), root, p);
+        }
+    }
+
+    fn palette_ui(&mut self, ctx: &egui::Context, root: &Path, p: Palette) {
+        #[derive(Clone)]
+        enum Act {
+            Save,
+            Open(String),
+            OpenFolder,
+            Mode(Mode),
+            Run,
+            Stop,
+            CloseTab,
+            SaveScene,
+            NewScript,
+        }
+        let mut entries: Vec<(String, Act)> = vec![
+            ("salvar arquivo".into(), Act::Save),
+            ("abrir pasta do projeto…".into(), Act::OpenFolder),
+            ("rodar o jogo".into(), Act::Run),
+            ("parar a execução".into(), Act::Stop),
+            ("fechar a aba".into(), Act::CloseTab),
+            ("salvar a cena do jogo".into(), Act::SaveScene),
+            ("novo script do nó selecionado".into(), Act::NewScript),
+            ("ir para o modo jogo".into(), Act::Mode(Mode::Jogo)),
+            ("ir para o modo código".into(), Act::Mode(Mode::Codigo)),
+            ("ir para o modo placa".into(), Act::Mode(Mode::Placa)),
+        ];
+        for f in self.files.iter().take(120) {
+            entries.push((format!("abrir · {f}"), Act::Open(f.clone())));
+        }
+        let q = self.palette_query.to_lowercase();
+        let filtered: Vec<(String, Act)> = entries
+            .into_iter()
+            .filter(|(label, _)| q.is_empty() || label.to_lowercase().contains(&q))
+            .collect();
+        if self.palette_sel >= filtered.len() {
+            self.palette_sel = filtered.len().saturating_sub(1);
+        }
+        let mut chosen: Option<Act> = None;
+        let mut close = false;
+        egui::Window::new("comandos")
+            .id(egui::Id::new("dev-palette"))
+            .anchor(egui::Align2::CENTER_TOP, [0.0, 64.0])
+            .fixed_size([540.0, 380.0])
+            .title_bar(false)
+            .resizable(false)
+            .frame(
+                egui::Frame::new()
+                    .fill(p.bg)
+                    .stroke(egui::Stroke::new(1.0_f32, p.border_strong))
+                    .corner_radius(10.0)
+                    .inner_margin(10.0),
+            )
+            .show(ctx, |ui| {
+                let r = ui.add(
+                    egui::TextEdit::singleline(&mut self.palette_query)
+                        .hint_text("comando ou arquivo…")
+                        .desired_width(f32::INFINITY)
+                        .font(egui::TextStyle::Monospace),
+                );
+                if ui.memory(|m| m.focused().is_none()) {
+                    r.request_focus();
+                }
+                if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    close = true;
+                }
+                if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    chosen = filtered.first().map(|(_, a)| a.clone());
+                }
+                ui.add_space(6.0);
+                crate::kit::hairline(ui, p);
+                egui::ScrollArea::vertical()
+                    .id_salt("dev-palette-list")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        for (i, (label, act)) in filtered.iter().take(60).enumerate() {
+                            if crate::kit::Row::new(label)
+                                .selected(i == self.palette_sel)
+                                .show(ui, p)
+                                .clicked()
+                            {
+                                chosen = Some(act.clone());
+                            }
+                        }
+                        if filtered.is_empty() {
+                            ui.label(
+                                egui::RichText::new("nada com esse nome")
+                                    .size(11.0)
+                                    .color(p.faint),
+                            );
+                        }
+                    });
+            });
+        if close {
+            self.palette_open = false;
+        }
+        let Some(act) = chosen else { return };
+        self.palette_open = false;
+        match act {
+            Act::Save => {
+                self.save_active(root);
+            }
+            Act::Open(rel) => self.open_file(root, &rel),
+            Act::OpenFolder => {
+                if let Some(dir) = rfd::FileDialog::new()
+                    .set_title("Abrir pasta do projeto")
+                    .pick_folder()
+                {
+                    self.folder = Some(dir);
+                    self.folder_from_env = false;
+                    self.files.clear();
+                    self.buffers.clear();
+                    self.active = 0;
+                    self.list_files();
+                    self.save(root);
+                }
+            }
+            Act::Mode(m) => {
+                self.mode = m;
+                self.save(root);
+            }
+            Act::Run => self.run_game(root),
+            Act::Stop => self.stop(),
+            Act::CloseTab => self.close_active(),
+            Act::SaveScene => self.save_scene(root),
+            Act::NewScript => {
+                if let Some(id) = self.scene.selected_or_first(self.sel_node) {
+                    self.new_node_script(root, id);
+                }
+            }
+        }
+    }
+
+    // ── placa ───────────────────────────────────────────────────────────
+
+    fn placa(&mut self, ui: &mut egui::Ui, root: &Path, p: Palette) {
+        let mut sim = false;
+        ui.horizontal(|ui| {
+            ui.add_space(2.0);
+            let items = [("", "esquema"), ("", "placa"), ("", "biblioteca")];
+            if let Some(i) = crate::kit::tabs(ui, &items, self.placa_view.index(), p) {
+                self.placa_view = PlacaView::from_index(i);
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if crate::kit::quiet(ui, Some(crate::icons::SIGMA), "simulação dc", p).clicked() {
+                    sim = true;
+                }
+                if let Some(s) = &self.status {
+                    ui.label(egui::RichText::new(s).size(9.5).color(p.faint));
+                }
+            });
+        });
+        crate::kit::hairline(ui, p);
+        if sim {
+            self.placa_view = PlacaView::Sim;
+        }
+        match self.placa_view {
+            PlacaView::Esquema => self.schematic(ui, root, p),
+            PlacaView::Placa => self.board(ui, root, p),
+            PlacaView::Biblioteca => self.library(ui, p),
+            PlacaView::Sim => {
+                ui.horizontal(|ui| {
+                    if crate::kit::quiet(ui, Some(crate::icons::CHEVRON_LEFT), "voltar à placa", p)
+                        .clicked()
+                    {
+                        self.placa_view = PlacaView::Placa;
+                    }
+                    crate::studios::chrome::panel_head(
+                        ui,
+                        Some(crate::icons::SIGMA),
+                        "simulação dc",
+                        p,
+                    );
+                });
+                crate::kit::hairline(ui, p);
+                self.sim(ui, p);
+            }
+        }
+    }
+
+    fn library(&mut self, ui: &mut egui::Ui, p: Palette) {
+        egui::ScrollArea::vertical()
+            .id_salt("dev-library")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                crate::kit::section(ui, "símbolos", p);
+                ui.label(
+                    egui::RichText::new("clique num símbolo para colocá-lo no esquema.")
+                        .size(10.0)
+                        .color(p.faint),
+                );
+                let mut place: Option<Symbol> = None;
+                ui.horizontal_wrapped(|ui| {
+                    for sym in [
+                        Symbol::Resistor,
+                        Symbol::Capacitor,
+                        Symbol::Inductor,
+                        Symbol::Diode,
+                        Symbol::Led,
+                        Symbol::Source,
+                        Symbol::Ground,
+                        Symbol::Ic,
+                    ] {
+                        let (rect, r) =
+                            ui.allocate_exact_size(egui::vec2(132.0, 96.0), egui::Sense::click());
+                        let fill = if r.hovered() {
+                            p.bg_hover
+                        } else {
+                            p.bg_secondary
+                        };
+                        ui.painter().rect(
+                            rect,
+                            7.0,
+                            fill,
+                            egui::Stroke::new(
+                                1.0_f32,
+                                if r.hovered() {
+                                    p.border_strong
+                                } else {
+                                    p.border
+                                },
+                            ),
+                            egui::StrokeKind::Inside,
+                        );
+                        let comp = Comp {
+                            reference: sym.label().into(),
+                            value: default_value(sym),
+                            symbol: sym,
+                            x: 60.0,
+                            y: 40.0,
+                            rotation: 0,
+                        };
+                        draw_symbol(ui.painter(), &comp, rect, 2.0, p.text);
+                        ui.painter().text(
+                            rect.center_bottom() - egui::vec2(0.0, 12.0),
+                            egui::Align2::CENTER_BOTTOM,
+                            sym.label(),
+                            egui::FontId::monospace(9.5),
+                            p.muted,
+                        );
+                        if r.clicked() {
+                            place = Some(sym);
+                        }
+                    }
+                });
+                if let Some(sym) = place {
+                    self.sch_tool = SchTool::Place(sym);
+                    self.placa_view = PlacaView::Esquema;
+                    self.status = Some(format!("{}: clique no esquema para colocar.", sym.label()));
+                }
+                ui.add_space(8.0);
+                crate::kit::section(ui, "pegadas na placa", p);
+                let fps: Vec<(usize, String, String, usize)> = self
+                    .pcb
+                    .footprints
+                    .iter()
+                    .enumerate()
+                    .map(|(i, f)| (i, f.reference.clone(), f.value.clone(), f.pads.len()))
+                    .collect();
+                if fps.is_empty() {
+                    ui.label(
+                        egui::RichText::new(
+                            "a placa ainda não tem pegadas; atualize a partir do esquema.",
+                        )
+                        .size(10.5)
+                        .color(p.faint),
+                    );
+                }
+                for (i, reference, value, pads) in fps {
+                    if crate::kit::Row::new(&format!("{reference} · {value}"))
+                        .icon(crate::icons::COMPONENT)
+                        .trailing(format!("{pads} pads"))
+                        .selected(self.sel_fp == Some(i))
+                        .show(ui, p)
+                        .clicked()
+                    {
+                        self.sel_fp = Some(i);
+                        self.placa_view = PlacaView::Placa;
+                    }
+                }
+                ui.add_space(8.0);
+                crate::kit::section(ui, "camadas", p);
+                for (name, color, on) in [
+                    (
+                        "F.Cu",
+                        egui::Color32::from_rgb(0xc9, 0xa2, 0x27),
+                        self.show_top,
+                    ),
+                    (
+                        "B.Cu",
+                        egui::Color32::from_rgb(0x60, 0x90, 0xd0),
+                        self.show_bottom,
+                    ),
+                    (
+                        "F.SilkS",
+                        egui::Color32::from_rgb(0xd9, 0xd4, 0xc5),
+                        self.show_refs,
+                    ),
+                    ("Edge.Cuts", p.faint, self.show_grid),
+                ] {
+                    ui.horizontal(|ui| {
+                        crate::studios::chrome::swatch(ui, color);
+                        ui.label(egui::RichText::new(name).size(10.5).color(p.text));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if crate::studios::chrome::eye(ui, on, p).clicked() {
+                                match name {
+                                    "F.Cu" => self.show_top = !self.show_top,
+                                    "B.Cu" => self.show_bottom = !self.show_bottom,
+                                    "F.SilkS" => self.show_refs = !self.show_refs,
+                                    _ => self.show_grid = !self.show_grid,
+                                }
+                            }
+                        });
+                    });
+                }
+                ui.add_space(8.0);
+                crate::kit::section(ui, "netlist e drc", p);
+                let nets = self.schematic.netlist().nets.len();
+                let (errors, warnings) = drc_summary(&self.drc);
+                ui.label(
+                    egui::RichText::new(format!(
+                        "{nets} redes · DRC {errors} erros · {warnings} avisos"
+                    ))
+                    .monospace()
+                    .size(10.0)
+                    .color(p.muted),
+                );
+                if crate::kit::quiet(ui, Some(crate::icons::TRIANGLE_ALERT), "rodar DRC", p)
+                    .clicked()
+                {
+                    self.drc();
+                }
+            });
+    }
+
+    fn sim(&mut self, ui: &mut egui::Ui, p: Palette) {
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new("malha DC")
+                    .font(crate::kit::medium(13.0))
+                    .color(p.text),
+            );
+            ui.label(
+                egui::RichText::new("nó 0 é o terra; resistores em ohm, fontes em volt")
+                    .size(11.0)
+                    .color(p.faint),
+            );
+        });
+        ui.add_space(6.0);
+        let mut remove = None;
+        egui::Grid::new("circuit-parts")
+            .num_columns(5)
+            .spacing([10.0, 6.0])
+            .striped(true)
+            .show(ui, |ui| {
+                ui.label(egui::RichText::new("componente").size(11.0).color(p.faint));
+                ui.label(egui::RichText::new("nó A").size(11.0).color(p.faint));
+                ui.label(egui::RichText::new("nó B").size(11.0).color(p.faint));
+                ui.label(egui::RichText::new("valor").size(11.0).color(p.faint));
+                ui.label("");
+                ui.end_row();
+                for (i, part) in self.circuit.parts.iter_mut().enumerate() {
+                    let fonte = matches!(part, Part::Fonte { .. });
+                    egui::ComboBox::from_id_salt(("tipo", i))
+                        .width(96.0)
+                        .selected_text(if fonte { "fonte" } else { "resistor" })
+                        .show_ui(ui, |ui| {
+                            if ui.selectable_label(!fonte, "resistor").clicked() {
+                                if let Part::Fonte { a, b, .. } = *part {
+                                    *part = Part::Resistor { a, b, ohms: 1000.0 };
+                                }
+                            }
+                            if ui.selectable_label(fonte, "fonte").clicked() {
+                                if let Part::Resistor { a, b, .. } = *part {
+                                    *part = Part::Fonte { a, b, volts: 5.0 };
+                                }
+                            }
+                        });
+                    let (mut a, mut b, mut v) = match *part {
+                        Part::Resistor { a, b, ohms } => (a, b, ohms),
+                        Part::Fonte { a, b, volts } => (a, b, volts),
+                    };
+                    if ui
+                        .add(
+                            egui::DragValue::new(&mut a)
+                                .range(0..=self.circuit.nodes.saturating_sub(1)),
+                        )
+                        .changed()
+                    {
+                        match part {
+                            Part::Resistor { a: x, .. } | Part::Fonte { a: x, .. } => *x = a,
+                        }
+                    }
+                    if ui
+                        .add(
+                            egui::DragValue::new(&mut b)
+                                .range(0..=self.circuit.nodes.saturating_sub(1)),
+                        )
+                        .changed()
+                    {
+                        match part {
+                            Part::Resistor { b: x, .. } | Part::Fonte { b: x, .. } => *x = b,
+                        }
+                    }
+                    if ui
+                        .add(
+                            egui::DragValue::new(&mut v)
+                                .speed(if fonte { 0.1 } else { 10.0 })
+                                .suffix(if fonte { " V" } else { " Ω" }),
+                        )
+                        .changed()
+                    {
+                        match part {
+                            Part::Resistor { ohms, .. } => *ohms = v.max(0.001),
+                            Part::Fonte { volts, .. } => *volts = v,
+                        }
+                    }
+                    if ui.button("×").clicked() {
+                        remove = Some(i);
+                    }
+                    ui.end_row();
+                }
+            });
+        if let Some(i) = remove {
+            self.circuit.parts.remove(i);
+            self.solution = None;
+        }
+        ui.horizontal(|ui| {
+            if crate::kit::button(ui, Some(crate::icons::PLUS), "resistor", p).clicked() {
+                let n = self.circuit.nodes.max(2);
+                self.circuit.parts.push(Part::Resistor {
+                    a: 1,
+                    b: n - 1,
+                    ohms: 1000.0,
+                });
+            }
+            if crate::kit::button(ui, Some(crate::icons::ZAP), "fonte", p).clicked() {
+                self.circuit.parts.push(Part::Fonte {
+                    a: 1,
+                    b: 0,
+                    volts: 5.0,
+                });
+            }
+            let mut nodes = self.circuit.nodes;
+            if ui
+                .add(
+                    egui::DragValue::new(&mut nodes)
+                        .range(2..=16)
+                        .prefix("nós "),
+                )
+                .changed()
+            {
+                self.circuit.nodes = nodes;
+            }
+            if crate::kit::primary(ui, "calcular", p).clicked() {
+                match solve(&self.circuit) {
+                    Ok(s) => {
+                        self.solution = Some(s);
+                        self.circuit_error = None;
+                    }
+                    Err(e) => {
+                        self.circuit_error = Some(e);
+                        self.solution = None;
+                    }
+                }
+            }
+        });
+        if let Some(e) = &self.circuit_error {
+            ui.label(egui::RichText::new(e).size(12.0).color(p.error));
+        }
+        if let Some(s) = &self.solution {
+            ui.add_space(8.0);
+            crate::kit::section(ui, "tensões nos nós", p);
+            ui.horizontal_wrapped(|ui| {
+                for (i, v) in s.volts.iter().enumerate() {
+                    ui.label(
+                        egui::RichText::new(format!("nó {i}: {v:.3} V"))
+                            .monospace()
+                            .size(12.0)
+                            .color(p.text),
+                    );
+                    ui.add_space(12.0);
+                }
+            });
+            ui.add_space(4.0);
+            crate::kit::section(ui, "corrente e potência", p);
+            for (i, part) in self.circuit.parts.iter().enumerate() {
+                if let (Some(a), Some(w)) = (s.amps.get(i), s.watts.get(i)) {
+                    let (na, nb) = part.nodes();
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "#{}  {}→{}  {:.4} A  ·  {:.4} W",
+                            i + 1,
+                            na,
+                            nb,
+                            a,
+                            w
+                        ))
+                        .monospace()
+                        .size(11.5)
+                        .color(p.muted),
+                    );
+                }
+            }
+        }
+    }
+
+    fn motor_ui(&mut self, ui: &mut egui::Ui, root: &Path, p: Palette) {
+        if self.motor.tx.is_none() {
+            let found = self.motor.model.clone().or_else(|| find_model(root));
+            if let Some(m) = found {
+                start_motor(&mut self.motor, m);
+            }
+        }
+        let mut frame = None;
+        if let Some(rx) = &self.motor.rx {
+            while let Ok(msg) = rx.try_recv() {
+                match msg {
+                    MotorMsg::Frame(w, h, px) => frame = Some((w, h, px)),
+                    MotorMsg::Status(s) => self.motor.status = s,
+                }
+            }
+        }
+        if let Some((w, h, px)) = frame {
+            let img = egui::ColorImage::from_rgba_unmultiplied([w, h], &px);
+            self.motor.tex = Some(ui.ctx().load_texture(
+                "motor-preview",
+                img,
+                egui::TextureOptions::LINEAR,
+            ));
+        }
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new("motor 3d")
+                    .font(crate::kit::medium(12.0))
+                    .color(p.text),
+            );
+            ui.label(
+                egui::RichText::new("fluidos estáveis, volume e rasterizador em cpu")
+                    .size(10.0)
+                    .color(p.faint),
+            );
+        });
+        let mut cmd: Option<MotorCmd> = None;
+        let mut open_model = false;
+        let names: Vec<String> = self.motor_scene_names();
+        ui.horizontal(|ui| {
+            if crate::kit::button(ui, Some(crate::icons::FOLDER_OPEN), "abrir .glb", p).clicked() {
+                open_model = true;
+            }
+            egui::ComboBox::from_id_salt("motor-scene")
+                .width(150.0)
+                .selected_text(names.get(self.motor.scene).cloned().unwrap_or_default())
+                .show_ui(ui, |ui| {
+                    for (i, n) in names.iter().enumerate() {
+                        if ui.selectable_label(self.motor.scene == i, n).clicked() {
+                            self.motor.scene = i;
+                            cmd = Some(MotorCmd::Scene(i));
+                        }
+                    }
+                });
+            let label = if self.motor.playing {
+                "pausar"
+            } else {
+                "tocar"
+            };
+            if crate::kit::button(ui, Some(crate::icons::PLAY), label, p).clicked() {
+                self.motor.playing = !self.motor.playing;
+                cmd = Some(MotorCmd::Play(self.motor.playing));
+            }
+            if crate::kit::primary(ui, "exportar filme", p).clicked() {
+                if let Some(path) = rfd::FileDialog::new()
+                    .set_file_name("andromeda-motor.mp4")
+                    .add_filter("mp4", &["mp4"])
+                    .save_file()
+                {
+                    cmd = Some(MotorCmd::Export(path));
+                }
+            }
+        });
+        if open_model {
+            if let Some(path) = rfd::FileDialog::new()
+                .add_filter("glTF", &["glb"])
+                .pick_file()
+            {
+                self.motor.model = Some(path.clone());
+                start_motor(&mut self.motor, path);
+            }
+        }
+        if let Some(c) = cmd {
+            if let Some(tx) = &self.motor.tx {
+                let _ = tx.send(c);
+            }
+        }
+        if !self.motor.status.is_empty() {
+            ui.label(
+                egui::RichText::new(&self.motor.status)
+                    .size(10.5)
+                    .color(p.faint),
+            );
+        }
+        ui.add_space(2.0);
+        let avail = ui.available_size();
+        let (rect, _) = ui.allocate_exact_size(avail, egui::Sense::hover());
+        ui.painter()
+            .rect_filled(rect, 0.0, egui::Color32::from_rgb(0x10, 0x11, 0x14));
+        if let Some(tex) = &self.motor.tex {
+            let s = tex.size_vec2();
+            let scale = (rect.width() / s.x).min(rect.height() / s.y);
+            let size = egui::vec2(s.x * scale, s.y * scale);
+            let dst = egui::Rect::from_center_size(rect.center(), size);
+            ui.painter().image(
+                tex.id(),
+                dst,
+                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                egui::Color32::WHITE,
+            );
+            ui.painter().rect_stroke(
+                dst,
+                0.0,
+                egui::Stroke::new(1.0_f32, p.border),
+                egui::StrokeKind::Outside,
+            );
+        } else {
+            ui.painter().text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                "abra um .glb para a simulação",
+                egui::FontId::proportional(12.0),
+                p.faint,
+            );
+        }
+    }
+
+    fn assets(&mut self, ui: &mut egui::Ui, root: &Path, p: Palette) {
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label(crate::kit::icon(crate::icons::SUN, 14.0).color(p.muted));
+            ui.label(
+                egui::RichText::new("assetlib · luz de sprite")
+                    .font(crate::kit::medium(12.0))
+                    .color(p.text),
+            );
+            ui.label(
+                egui::RichText::new("rim light, normal map e shader")
+                    .size(10.0)
+                    .color(p.faint),
+            );
+        });
+        let full = ui.available_rect_before_wrap();
+        let left_w = (full.width() * 0.44).clamp(320.0, 430.0);
+        let left = egui::Rect::from_min_max(full.min, egui::pos2(full.min.x + left_w, full.max.y));
+        let right = egui::Rect::from_min_max(egui::pos2(left.max.x + 8.0, full.min.y), full.max);
+        ui.painter().vline(
+            left.max.x + 3.0,
+            full.y_range(),
+            egui::Stroke::new(1.0_f32, p.border),
+        );
+        ui.scope_builder(egui::UiBuilder::new().max_rect(left), |ui| {
+            egui::ScrollArea::vertical()
+                .id_salt("game-light")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    self.light
+                        .ui(ui, p, root, crate::studios::light::Purpose::Game);
+                });
+        });
+        ui.scope_builder(egui::UiBuilder::new().max_rect(right.shrink2(egui::vec2(6.0, 0.0))), |ui| {
+            egui::ScrollArea::vertical().id_salt("game-shader").auto_shrink([false, false]).show(ui, |ui| {
+                crate::kit::section(ui, "o shader", p);
+                ui.horizontal_wrapped(|ui| {
+                    if crate::kit::button(ui, Some(crate::icons::COPY), "copiar GLSL", p).clicked() {
+                        ui.ctx().copy_text(techne_core::sprite_light::shader_glsl());
+                        self.status = Some("shader copiado".into());
+                    }
+                    if crate::kit::button(ui, Some(crate::icons::SAVE), "salvar em modelos", p).clicked() {
+                        let dir = root.join("Modelos");
+                        let _ = std::fs::create_dir_all(&dir);
+                        match std::fs::write(dir.join("rim-light.glsl"), techne_core::sprite_light::shader_glsl()) {
+                            Ok(()) => self.status = Some("Modelos/rim-light.glsl".into()),
+                            Err(e) => self.status = Some(e.to_string()),
+                        }
+                    }
+                });
+                let shader = techne_core::sprite_light::shader_glsl();
+                ui.add_space(4.0);
+                let mut view = shader.clone();
+                ui.add(egui::TextEdit::multiline(&mut view).code_editor().interactive(false).desired_width(f32::INFINITY).desired_rows(16));
+                crate::kit::section(ui, "como usar", p);
+                ui.label(egui::RichText::new("1. o png do sprite sai com alfa; o normal map gerado usa opengl (verde para cima).\n2. no shader, u_light é a direção da luz em xy; u_behind é max(0, -light.z).\n3. um normal map directx precisa de u_flip_green = true.\n4. o mesmo efeito aparece no cinema, no inspetor da camada, como rim light.").size(10.0).color(p.muted));
+            });
+        });
+    }
+
+    fn schematic(&mut self, ui: &mut egui::Ui, root: &Path, p: Palette) {
+        let mut save_tsch = false;
+        let mut open_tsch = false;
+        let mut export: Option<&str> = None;
+        let mut update = false;
+        ui.horizontal(|ui| {
+            ui.add_space(2.0);
+            crate::studios::chrome::menu(ui, "arquivo", p, |ui| {
+                if crate::kit::menu_item(ui, crate::icons::SAVE, "salvar .tsch", p) {
+                    save_tsch = true;
+                    ui.close();
+                }
+                if crate::kit::menu_item(ui, crate::icons::FOLDER_OPEN, "abrir .tsch", p) {
+                    open_tsch = true;
+                    ui.close();
+                }
+                crate::kit::menu_sep(ui, p);
+                if crate::kit::menu_item(ui, crate::icons::TABLE, "netlist csv (altium/proteus)", p)
+                {
+                    export = Some("csv");
+                    ui.close();
+                }
+                if crate::kit::menu_item(ui, crate::icons::SIGMA, "netlist spice", p) {
+                    export = Some("spice");
+                    ui.close();
+                }
+            });
+            crate::studios::chrome::menu(ui, "esquema", p, |ui| {
+                if crate::kit::menu_item(
+                    ui,
+                    crate::icons::REFRESH_CW,
+                    "atualizar placa a partir do esquema",
+                    p,
+                ) {
+                    update = true;
+                    ui.close();
+                }
+                if crate::kit::menu_item(ui, crate::icons::TRASH_2, "limpar fios", p) {
+                    self.schematic.wires.clear();
+                    ui.close();
+                }
+            });
+            crate::studios::chrome::menu(ui, "ver", p, |ui| {
+                if crate::kit::menu_item(ui, crate::icons::MAXIMIZE, "zoom 100%", p) {
+                    self.sch_zoom = 1.0;
+                    ui.close();
+                }
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.add_space(4.0);
+                if crate::kit::primary(ui, "atualizar placa", p).clicked() {
+                    update = true;
+                }
+                ui.label(
+                    egui::RichText::new(format!(
+                        "{} comp · {} redes · {} fios",
+                        self.schematic.comps.len(),
+                        self.schematic.netlist().nets.len(),
+                        self.schematic.wires.len()
+                    ))
+                    .monospace()
+                    .size(9.5)
+                    .color(p.faint),
+                );
+            });
+        });
+        crate::kit::hairline(ui, p);
+        ui.horizontal_wrapped(|ui| {
+            ui.add_space(2.0);
+            for (sym, label) in [
+                (Symbol::Resistor, "R"),
+                (Symbol::Capacitor, "C"),
+                (Symbol::Inductor, "L"),
+                (Symbol::Diode, "D"),
+                (Symbol::Led, "LED"),
+                (Symbol::Source, "V"),
+                (Symbol::Ground, "GND"),
+                (Symbol::Ic, "IC"),
+            ] {
+                let on = self.sch_tool == SchTool::Place(sym);
+                if crate::kit::chip(ui, Some(crate::icons::COMPONENT), label, on, p).clicked() {
+                    self.sch_tool = if on {
+                        SchTool::Select
+                    } else {
+                        SchTool::Place(sym)
+                    };
+                }
+            }
+            ui.separator();
+            ui.label(egui::RichText::new("rótulo").size(10.0).color(p.faint));
+            ui.add(
+                egui::TextEdit::singleline(&mut self.label_text)
+                    .hint_text("GND")
+                    .desired_width(64.0),
+            );
+            if crate::kit::quiet(ui, Some(crate::icons::PLUS), "colocar", p).clicked() {
+                let text = self.label_text.trim().to_string();
+                if !text.is_empty() {
+                    self.schematic.labels.push(Label {
+                        text: text.clone(),
+                        x: 50.0,
+                        y: 50.0,
+                    });
+                    self.label_text.clear();
+                    self.status = Some(format!(
+                        "rótulo {text} posto no centro; arraste-o se quiser."
+                    ));
+                }
+            }
+        });
+        crate::kit::hairline(ui, p);
+        if save_tsch {
+            let content = serde_json::to_value(&self.schematic).unwrap_or_default();
+            let mut pkg = Package::new(NativeKind::Schematic, "esquema", content);
+            pkg = pkg.with_source("Dev/esquema.tsch");
+            match pkg.save(&root.join("Dev/esquema.tsch")) {
+                Ok(()) => self.status = Some("salvo em Dev/esquema.tsch".into()),
+                Err(e) => self.status = Some(e),
+            }
+        }
+        if open_tsch {
+            if let Some(f) = rfd::FileDialog::new()
+                .add_filter("Techne esquema", &["tsch"])
+                .pick_file()
+            {
+                match Package::load(&f).and_then(|p| {
+                    serde_json::from_value::<Schematic>(p.content).map_err(|e| e.to_string())
+                }) {
+                    Ok(s) => {
+                        self.schematic = s;
+                        self.sel_comp = None;
+                        self.status = Some(format!("aberto: {}", f.display()));
+                    }
+                    Err(e) => self.status = Some(e),
+                }
+            }
+        }
+        if let Some(k) = export {
+            let (rel, text) = if k == "csv" {
+                ("Dev/netlist.csv", self.schematic.to_csv())
+            } else {
+                ("Dev/esquema.cir", self.schematic.to_spice())
+            };
+            match std::fs::write(root.join(rel), text) {
+                Ok(()) => self.status = Some(format!("salvo em {rel}")),
+                Err(e) => self.status = Some(e.to_string()),
+            }
+        }
+        if update {
+            self.update_pcb();
+            self.save(root);
+            self.status = Some("placa atualizada a partir do esquema.".into());
+        }
+
+        let full = fill_rect(ui);
+        let status_h = 20.0;
+        let body = egui::Rect::from_min_max(
+            full.min,
+            egui::pos2(full.max.x, (full.max.y - status_h).max(full.min.y + 120.0)),
+        );
+        let rail_w = 34.0;
+        let side_w = 236.0;
+        let rail = egui::Rect::from_min_max(body.min, egui::pos2(body.min.x + rail_w, body.max.y));
+        let side = egui::Rect::from_min_max(egui::pos2(body.max.x - side_w, body.min.y), body.max);
+        let canvas = egui::Rect::from_min_max(
+            egui::pos2(rail.max.x + 4.0, body.min.y),
+            egui::pos2(side.min.x - 6.0, body.max.y),
+        );
+        ui.painter().vline(
+            rail.max.x + 2.0,
+            body.y_range(),
+            egui::Stroke::new(1.0_f32, p.border),
+        );
+        ui.painter().vline(
+            side.min.x - 3.0,
+            body.y_range(),
+            egui::Stroke::new(1.0_f32, p.border),
+        );
+        let active = match self.sch_tool {
+            SchTool::Select => 0,
+            SchTool::Wire => 1,
+            SchTool::Rotate => 2,
+            SchTool::Delete => 3,
+            SchTool::Place(_) => 0,
+        };
+        let mut rail_click = None;
+        ui.scope_builder(egui::UiBuilder::new().max_rect(rail), |ui| {
+            rail_click = crate::studios::chrome::tool_rail(
+                ui,
+                &[
+                    (crate::icons::MOUSE_POINTER_2, "selecionar"),
+                    (crate::icons::SPLINE, "fio"),
+                    (crate::icons::ROTATE_CW, "girar"),
+                    (crate::icons::TRASH_2, "apagar"),
+                ],
+                Some(active),
+                p,
+            );
+        });
+        if let Some(i) = rail_click {
+            self.sch_tool = match i {
+                1 => SchTool::Wire,
+                2 => SchTool::Rotate,
+                3 => SchTool::Delete,
+                _ => SchTool::Select,
+            };
+        }
+
+        ui.painter().rect_filled(canvas, 4.0, p.code_bg);
+        if self.show_grid {
+            let s = sch_scale(canvas, self.sch_zoom);
+            let grid =
+                egui::Color32::from_rgba_unmultiplied(p.faint.r(), p.faint.g(), p.faint.b(), 46);
+            let o = sch_origin(canvas, s);
+            let mut x = 0.0;
+            while x <= 120.0 {
+                let gx = o.x + x * s;
+                ui.painter()
+                    .vline(gx, canvas.y_range(), egui::Stroke::new(0.6_f32, grid));
+                x += 2.5;
+            }
+            let mut y = 0.0;
+            while y <= 80.0 {
+                let gy = o.y + y * s;
+                ui.painter()
+                    .hline(canvas.x_range(), gy, egui::Stroke::new(0.6_f32, grid));
+                y += 2.5;
+            }
+        }
+        for w in &self.schematic.wires {
+            let a = sch_to_screen(w.a.0, w.a.1, canvas, self.sch_zoom);
+            let b = sch_to_screen(w.b.0, w.b.1, canvas, self.sch_zoom);
+            ui.painter().line_segment(
+                [a, b],
+                egui::Stroke::new(1.4_f32, egui::Color32::from_rgb(0x7f, 0xa8, 0x92)),
+            );
+        }
+        for (i, c) in self.schematic.comps.iter().enumerate() {
+            let sel = self.sel_comp == Some(i);
+            draw_symbol(
+                ui.painter(),
+                c,
+                canvas,
+                self.sch_zoom,
+                if sel { p.accent_strong } else { p.text },
+            );
+            let center = sch_to_screen(c.x, c.y, canvas, self.sch_zoom);
+            let off = 5.0 * sch_scale(canvas, self.sch_zoom) + 4.0;
+            let color = if sel { p.accent_strong } else { p.muted };
+            match c.symbol {
+                Symbol::Ground => {
+                    ui.painter().text(
+                        center + egui::vec2(0.0, off),
+                        egui::Align2::CENTER_TOP,
+                        &c.reference,
+                        egui::FontId::proportional(9.0),
+                        color,
+                    );
+                }
+                _ => {
+                    ui.painter().text(
+                        center - egui::vec2(0.0, off),
+                        egui::Align2::CENTER_BOTTOM,
+                        &c.reference,
+                        egui::FontId::proportional(9.0),
+                        color,
+                    );
+                    if !c.value.is_empty() {
+                        ui.painter().text(
+                            center + egui::vec2(0.0, off),
+                            egui::Align2::CENTER_TOP,
+                            &c.value,
+                            egui::FontId::proportional(9.0),
+                            color,
+                        );
+                    }
+                }
+            }
+        }
+        for l in &self.schematic.labels {
+            let pos = sch_to_screen(l.x, l.y, canvas, self.sch_zoom);
+            ui.painter().text(
+                pos + egui::vec2(7.0, -7.0),
+                egui::Align2::LEFT_BOTTOM,
+                &l.text,
+                egui::FontId::monospace(9.0),
+                p.accent,
+            );
+        }
+        if let Some(a) = self.wire_start {
+            let pa = sch_to_screen(a.0, a.1, canvas, self.sch_zoom);
+            if let Some(pos) = ui.input(|i| i.pointer.hover_pos()) {
+                ui.painter()
+                    .line_segment([pa, pos], egui::Stroke::new(1.0_f32, p.accent_strong));
+            }
+        }
+
+        let resp = ui.interact(
+            canvas,
+            egui::Id::new("dev-schematic"),
+            egui::Sense::click_and_drag(),
+        );
+        let mut cursor_mm = None;
+        if let Some(pos) = resp.interact_pointer_pos() {
+            let (mx, my) = sch_to_mm(pos, canvas, self.sch_zoom);
+            let (sx, sy) = (snap(mx, 2.5), snap(my, 2.5));
+            cursor_mm = Some((sx, sy));
+            match self.sch_tool {
+                SchTool::Select => {
+                    if resp.clicked() {
+                        let mut best = None;
+                        for (i, c) in self.schematic.comps.iter().enumerate() {
+                            let d = ((c.x - mx).powi(2) + (c.y - my).powi(2)).sqrt();
+                            if d < 9.0 && best.is_none_or(|(bd, _): (f32, usize)| d < bd) {
+                                best = Some((d, i));
+                            }
+                        }
+                        self.sel_comp = best.map(|(_, i)| i);
+                    }
+                    if resp.drag_started() {
+                        let mut best: Option<(f32, usize)> = None;
+                        for (i, c) in self.schematic.comps.iter().enumerate() {
+                            let d = ((c.x - mx).powi(2) + (c.y - my).powi(2)).sqrt();
+                            if d < 9.0 && best.is_none_or(|(bd, _)| d < bd) {
+                                best = Some((d, i));
+                            }
+                        }
+                        if let Some((_, i)) = best {
+                            self.sel_comp = Some(i);
+                        }
+                        if let Some(i) = self.sel_comp {
+                            let (ox, oy) = (self.schematic.comps[i].x, self.schematic.comps[i].y);
+                            self.drag_comp = Some((i, pos, ox, oy));
+                        }
+                    }
+                    if resp.dragged() {
+                        if let Some((i, start, ox, oy)) = &self.drag_comp {
+                            let d = pos - *start;
+                            let s = sch_scale(canvas, self.sch_zoom);
+                            if let Some(c) = self.schematic.comps.get_mut(*i) {
+                                c.x = snap(*ox + d.x / s, 1.25);
+                                c.y = snap(*oy + d.y / s, 1.25);
+                            }
+                        }
+                    }
+                    if resp.drag_stopped() {
+                        self.drag_comp = None;
+                    }
+                }
+                SchTool::Place(symbol) => {
+                    if resp.clicked() {
+                        let i = self.schematic.add(symbol, sx, sy);
+                        self.sel_comp = Some(i);
+                    }
+                }
+                SchTool::Wire => {
+                    if resp.clicked() {
+                        match self.wire_start {
+                            None => self.wire_start = Some((sx, sy)),
+                            Some(a) => {
+                                self.schematic.wires.push(Wire { a, b: (sx, sy) });
+                                self.wire_start = Some((sx, sy));
+                            }
+                        }
+                    }
+                    if resp.secondary_clicked() {
+                        self.wire_start = None;
+                    }
+                }
+                SchTool::Rotate => {
+                    if resp.clicked() {
+                        let mut best: Option<(f32, usize)> = None;
+                        for (i, c) in self.schematic.comps.iter().enumerate() {
+                            let d = ((c.x - mx).powi(2) + (c.y - my).powi(2)).sqrt();
+                            if d < 9.0 && best.is_none_or(|(bd, _)| d < bd) {
+                                best = Some((d, i));
+                            }
+                        }
+                        let target = best.map(|(_, i)| i).or(self.sel_comp);
+                        if let Some(i) = target {
+                            self.sel_comp = Some(i);
+                            if let Some(c) = self.schematic.comps.get_mut(i) {
+                                c.rotation = (c.rotation + 90) % 360;
+                            }
+                        }
+                    }
+                }
+                SchTool::Delete => {
+                    if resp.clicked() {
+                        let mut best: Option<(f32, usize)> = None;
+                        for (i, c) in self.schematic.comps.iter().enumerate() {
+                            let d = ((c.x - mx).powi(2) + (c.y - my).powi(2)).sqrt();
+                            if d < 9.0 && best.is_none_or(|(bd, _)| d < bd) {
+                                best = Some((d, i));
+                            }
+                        }
+                        if let Some((_, i)) = best {
+                            self.schematic.comps.remove(i);
+                            self.sel_comp = None;
+                        } else {
+                            let mut wi = None;
+                            for (i, w) in self.schematic.wires.iter().enumerate() {
+                                if dist_seg((mx, my), w.a, w.b) < 1.5 {
+                                    wi = Some(i);
+                                    break;
+                                }
+                            }
+                            if let Some(i) = wi {
+                                self.schematic.wires.remove(i);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let hint = match self.sch_tool {
+            SchTool::Select => "selecionar · arraste para mover",
+            SchTool::Place(_) => "clique para colocar o componente",
+            SchTool::Wire => "clique nos pontos do fio · direito termina",
+            SchTool::Rotate => "clique num componente para girar 90°",
+            SchTool::Delete => "clique num componente ou fio para apagar",
+        };
+        let srect =
+            egui::Rect::from_min_max(egui::pos2(full.min.x, full.max.y - status_h), full.max);
+        ui.scope_builder(egui::UiBuilder::new().max_rect(srect), |ui| {
+            let left = cursor_mm
+                .map(|(x, y)| format!("x {x:7.2}  y {y:7.2} mm · grade 2,5 mm"))
+                .unwrap_or_else(|| "x —  y — mm · grade 2,5 mm".into());
+            crate::studios::chrome::status_bar(ui, &left, &format!("esquema · {hint}"), p);
+        });
+
+        ui.scope_builder(egui::UiBuilder::new().max_rect(side.shrink2(egui::vec2(2.0, 6.0))), |ui| {
+            crate::studios::chrome::panel_head(ui, Some(crate::icons::TARGET), "propriedades", p);
+            if let Some(i) = self.sel_comp {
+                if let Some(c) = self.schematic.comps.get_mut(i) {
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("ref").size(10.0).color(p.faint));
+                        ui.add(egui::TextEdit::singleline(&mut c.reference).desired_width(56.0));
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("valor").size(10.0).color(p.faint));
+                        ui.add(egui::TextEdit::singleline(&mut c.value).desired_width(84.0));
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("x").size(10.0).color(p.faint));
+                        ui.add(egui::DragValue::new(&mut c.x).speed(0.5));
+                        ui.label(egui::RichText::new("y").size(10.0).color(p.faint));
+                        ui.add(egui::DragValue::new(&mut c.y).speed(0.5));
+                        if crate::kit::quiet(ui, Some(crate::icons::ROTATE_CW), "90°", p).clicked() {
+                            c.rotation = (c.rotation + 90) % 360;
+                        }
+                    });
+                }
+            } else {
+                ui.label(egui::RichText::new("escolha um componente no esquema").size(10.5).color(p.faint));
+            }
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                crate::studios::chrome::panel_head(ui, Some(crate::icons::NETWORK), "netlist", p);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(egui::RichText::new(format!("{}", self.schematic.netlist().nets.len())).monospace().size(9.5).color(p.faint));
+                });
+            });
+            egui::ScrollArea::vertical().id_salt("dev-nets").max_height((ui.available_height() - 70.0).max(80.0)).show(ui, |ui| {
+                for n in self.schematic.netlist().nets {
+                    let pins = n.pins.iter().map(|(r, p)| format!("{r}.{p}")).collect::<Vec<_>>().join(", ");
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(egui::RichText::new(&n.name).size(10.5).color(if n.name == "GND" { p.muted } else { p.text }));
+                        ui.label(egui::RichText::new(pins).monospace().size(9.0).color(p.faint));
+                    });
+                }
+                if self.schematic.labels.is_empty() {
+                    ui.add_space(4.0);
+                    ui.label(egui::RichText::new("um rótulo (GND, VCC) liga fios e pinos pelo nome, como no KiCad.").size(9.5).color(p.faint));
+                }
+            });
+            ui.add(egui::Slider::new(&mut self.sch_zoom, 0.5..=2.5).text("zoom"));
+            if let Some(s) = &self.status {
+                ui.add_space(4.0);
+                ui.label(egui::RichText::new(s).size(9.5).color(p.faint));
+            }
+        });
+    }
+
+    fn board(&mut self, ui: &mut egui::Ui, root: &Path, p: Palette) {
+        let mut update = false;
+        let mut drc = false;
+        let mut export: Option<&str> = None;
+        ui.horizontal(|ui| {
+            ui.add_space(2.0);
+            crate::studios::chrome::menu(ui, "arquivo", p, |ui| {
+                if crate::kit::menu_item(ui, crate::icons::SAVE, "salvar .tpcb", p) {
+                    let mut pkg = Package::new(
+                        NativeKind::Pcb,
+                        &self.pcb.name,
+                        serde_json::to_value(&self.pcb).unwrap_or_default(),
+                    );
+                    if let Some(rel) = &self.pcb_rel {
+                        pkg = pkg.with_source(rel);
+                    }
+                    match pkg.save(&root.join("Dev/placa.tpcb")) {
+                        Ok(()) => self.status = Some("salvo em Dev/placa.tpcb".into()),
+                        Err(e) => self.status = Some(e),
+                    }
+                    ui.close();
+                }
+                if crate::kit::menu_item(ui, crate::icons::FOLDER_OPEN, "abrir .tpcb", p) {
+                    if let Some(f) = rfd::FileDialog::new()
+                        .add_filter("Techne PCB", &["tpcb"])
+                        .pick_file()
+                    {
+                        match Package::load(&f).and_then(|p| {
+                            serde_json::from_value::<Pcb>(p.content).map_err(|e| e.to_string())
+                        }) {
+                            Ok(p) => {
+                                self.pcb = p;
+                                self.drc.clear();
+                                self.status = Some(format!("aberto: {}", f.display()));
+                            }
+                            Err(e) => self.status = Some(e),
+                        }
+                    }
+                    ui.close();
+                }
+                crate::kit::menu_sep(ui, p);
+                if crate::kit::menu_item(ui, crate::icons::UPLOAD, "abrir .kicad_pcb", p) {
+                    if let Some(f) = rfd::FileDialog::new()
+                        .add_filter("KiCad PCB", &["kicad_pcb"])
+                        .pick_file()
+                    {
+                        match std::fs::read_to_string(&f).and_then(|t| {
+                            from_kicad_pcb(
+                                &t,
+                                f.file_stem()
+                                    .map(|s| s.to_string_lossy())
+                                    .unwrap_or_default()
+                                    .as_ref(),
+                            )
+                            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))
+                        }) {
+                            Ok(p) => {
+                                self.pcb = p;
+                                self.drc.clear();
+                                self.status = Some(format!("kicad importado: {}", f.display()));
+                            }
+                            Err(e) => self.status = Some(format!("{e}")),
+                        }
+                    }
+                    ui.close();
+                }
+                if crate::kit::menu_item(ui, crate::icons::DOWNLOAD, "exportar .kicad_pcb", p) {
+                    export = Some("kicad");
+                    ui.close();
+                }
+                crate::kit::menu_sep(ui, p);
+                if crate::kit::menu_item(ui, crate::icons::DOWNLOAD, "gerber F.Cu", p) {
+                    export = Some("gbr-top");
+                    ui.close();
+                }
+                if crate::kit::menu_item(ui, crate::icons::DOWNLOAD, "gerber B.Cu", p) {
+                    export = Some("gbr-bot");
+                    ui.close();
+                }
+                if crate::kit::menu_item(ui, crate::icons::DOWNLOAD, "svg da placa", p) {
+                    export = Some("svg");
+                    ui.close();
+                }
+            });
+            crate::studios::chrome::menu(ui, "placa", p, |ui| {
+                if crate::kit::menu_item(ui, crate::icons::REFRESH_CW, "atualizar do esquema", p) {
+                    update = true;
+                    ui.close();
+                }
+                if crate::kit::menu_item(
+                    ui,
+                    crate::icons::TRIANGLE_ALERT,
+                    "DRC (clearance e conexões)",
+                    p,
+                ) {
+                    drc = true;
+                    ui.close();
+                }
+                if crate::kit::menu_check(ui, self.show_ratsnest, "ratsnest", p) {
+                    self.show_ratsnest = !self.show_ratsnest;
+                    ui.close();
+                }
+                crate::kit::menu_sep(ui, p);
+                if crate::kit::menu_item(ui, crate::icons::TRASH_2, "limpar trilhas e vias", p) {
+                    self.pcb.tracks.clear();
+                    self.pcb.vias.clear();
+                    ui.close();
+                }
+            });
+            crate::studios::chrome::menu(ui, "ver", p, |ui| {
+                if crate::kit::menu_check(ui, self.show_grid, "grade", p) {
+                    self.show_grid = !self.show_grid;
+                    ui.close();
+                }
+                if crate::kit::menu_check(ui, self.show_refs, "referências", p) {
+                    self.show_refs = !self.show_refs;
+                    ui.close();
+                }
+                if crate::kit::menu_check(ui, self.show_top, "camada F.Cu", p) {
+                    self.show_top = !self.show_top;
+                    ui.close();
+                }
+                if crate::kit::menu_check(ui, self.show_bottom, "camada B.Cu", p) {
+                    self.show_bottom = !self.show_bottom;
+                    ui.close();
+                }
+                crate::kit::menu_sep(ui, p);
+                if crate::kit::menu_item(ui, crate::icons::MAXIMIZE, "zoom 100%", p) {
+                    self.pcb_zoom = 1.0;
+                    ui.close();
+                }
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.add_space(4.0);
+                if crate::kit::primary(ui, "atualizar do esquema", p).clicked() {
+                    update = true;
+                }
+                if crate::kit::button(ui, Some(crate::icons::TRIANGLE_ALERT), "DRC", p).clicked() {
+                    drc = true;
+                }
+            });
+        });
+        crate::kit::hairline(ui, p);
+        if update {
+            self.update_pcb();
+            self.save(root);
+        }
+        if drc {
+            self.drc();
+        }
+        if let Some(k) = export {
+            self.export_board(root, k);
+        }
+
+        let full = fill_rect(ui);
+        let status_h = 20.0;
+        let body = egui::Rect::from_min_max(
+            full.min,
+            egui::pos2(full.max.x, (full.max.y - status_h).max(full.min.y + 120.0)),
+        );
+        let rail_w = 34.0;
+        let side_w = 244.0;
+        let rail = egui::Rect::from_min_max(body.min, egui::pos2(body.min.x + rail_w, body.max.y));
+        let side = egui::Rect::from_min_max(egui::pos2(body.max.x - side_w, body.min.y), body.max);
+        let col = egui::Rect::from_min_max(
+            egui::pos2(rail.max.x + 4.0, body.min.y),
+            egui::pos2(side.min.x - 6.0, body.max.y),
+        );
+        let tabs = egui::Rect::from_min_max(col.min, egui::pos2(col.max.x, col.min.y + 24.0));
+        let canvas = egui::Rect::from_min_max(egui::pos2(col.min.x, tabs.max.y + 2.0), col.max);
+        ui.painter().vline(
+            rail.max.x + 2.0,
+            body.y_range(),
+            egui::Stroke::new(1.0_f32, p.border),
+        );
+        ui.painter().vline(
+            side.min.x - 3.0,
+            body.y_range(),
+            egui::Stroke::new(1.0_f32, p.border),
+        );
+        let mut rail_click = None;
+        ui.scope_builder(egui::UiBuilder::new().max_rect(rail), |ui| {
+            rail_click = crate::studios::chrome::tool_rail(
+                ui,
+                &[
+                    (crate::icons::MOUSE_POINTER_2, "selecionar"),
+                    (crate::icons::SPLINE, "trilha"),
+                    (crate::icons::CIRCLE_DOT, "via"),
+                    (crate::icons::TRASH_2, "apagar"),
+                ],
+                Some(match self.pcb_tool {
+                    PcbTool::Select => 0,
+                    PcbTool::Route => 1,
+                    PcbTool::Via => 2,
+                    PcbTool::Delete => 3,
+                }),
+                p,
+            );
+        });
+        if let Some(i) = rail_click {
+            self.pcb_tool = match i {
+                1 => PcbTool::Route,
+                2 => PcbTool::Via,
+                3 => PcbTool::Delete,
+                _ => PcbTool::Select,
+            };
+        }
+        ui.scope_builder(
+            egui::UiBuilder::new().max_rect(tabs.shrink2(egui::vec2(1.0, 2.0))),
+            |ui| {
+                ui.horizontal(|ui| {
+                    ui.add_space(2.0);
+                    if crate::kit::chip(
+                        ui,
+                        Some(crate::icons::LAYERS),
+                        "F.Cu",
+                        self.pcb_layer == Layer::Top,
+                        p,
+                    )
+                    .clicked()
+                    {
+                        self.pcb_layer = Layer::Top;
+                    }
+                    if crate::kit::chip(
+                        ui,
+                        Some(crate::icons::LAYERS),
+                        "B.Cu",
+                        self.pcb_layer == Layer::Bottom,
+                        p,
+                    )
+                    .clicked()
+                    {
+                        self.pcb_layer = Layer::Bottom;
+                    }
+                    if crate::kit::chip(ui, Some(crate::icons::TYPE), "F.SilkS", self.show_refs, p)
+                        .clicked()
+                    {
+                        self.show_refs = !self.show_refs;
+                    }
+                    if crate::kit::chip(
+                        ui,
+                        Some(crate::icons::SQUARE_DASHED),
+                        "Edge.Cuts",
+                        self.show_grid,
+                        p,
+                    )
+                    .clicked()
+                    {
+                        self.show_grid = !self.show_grid;
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{:.0} × {:.0} mm",
+                                self.pcb.width, self.pcb.height
+                            ))
+                            .monospace()
+                            .size(9.5)
+                            .color(p.faint),
+                        );
+                    });
+                });
+            },
+        );
+        ui.painter().hline(
+            tabs.x_range(),
+            tabs.bottom(),
+            egui::Stroke::new(1.0_f32, p.border),
+        );
+        ui.painter().rect_filled(canvas, 4.0, p.code_bg);
+        let s = pcb_scale(canvas, &self.pcb, self.pcb_zoom);
+        let o = pcb_origin(canvas, &self.pcb, s);
+        let board =
+            egui::Rect::from_min_size(o, egui::vec2(self.pcb.width * s, self.pcb.height * s));
+        ui.painter()
+            .rect_filled(board, 2.0, egui::Color32::from_rgb(0x0f, 0x3d, 0x2e));
+        ui.painter().rect_stroke(
+            board,
+            2.0,
+            egui::Stroke::new(1.2_f32, p.accent_strong),
+            egui::StrokeKind::Inside,
+        );
+        if self.show_grid {
+            let grid = egui::Color32::from_rgba_unmultiplied(0xd9, 0xd4, 0xc5, 26);
+            let mut gx = 0.0;
+            while gx <= self.pcb.width + 0.01 {
+                let x = pcb_to_screen(gx, 0.0, canvas, &self.pcb, self.pcb_zoom).x;
+                ui.painter()
+                    .vline(x, board.y_range(), egui::Stroke::new(0.5_f32, grid));
+                gx += 2.5;
+            }
+            let mut gy = 0.0;
+            while gy <= self.pcb.height + 0.01 {
+                let y = pcb_to_screen(0.0, gy, canvas, &self.pcb, self.pcb_zoom).y;
+                ui.painter()
+                    .hline(board.x_range(), y, egui::Stroke::new(0.5_f32, grid));
+                gy += 2.5;
+            }
+        }
+        if self.show_top || self.show_bottom {
+            for (x, y, pad, f) in self.pcb.pad_worlds() {
+                let c = pcb_to_screen(x, y, canvas, &self.pcb, self.pcb_zoom);
+                let r = egui::Rect::from_center_size(c, egui::vec2(pad.w * s, pad.h * s));
+                let selected = self.sel_pad
+                    == Some((
+                        self.pcb
+                            .footprints
+                            .iter()
+                            .position(|fp| fp.reference == f.reference)
+                            .unwrap_or(usize::MAX),
+                        f.pads
+                            .iter()
+                            .position(|q| q.number == pad.number)
+                            .unwrap_or(usize::MAX),
+                    ));
+                ui.painter()
+                    .rect_filled(r, 1.0, egui::Color32::from_rgb(0xd9, 0xd4, 0xc5));
+                ui.painter().rect_stroke(
+                    r,
+                    1.0,
+                    egui::Stroke::new(
+                        if selected { 1.6_f32 } else { 0.6_f32 },
+                        if selected { p.accent_strong } else { p.text },
+                    ),
+                    egui::StrokeKind::Inside,
+                );
+            }
+        }
+        for (i, t) in self.pcb.tracks.iter().enumerate() {
+            if (t.layer == Layer::Top && !self.show_top)
+                || (t.layer == Layer::Bottom && !self.show_bottom)
+            {
+                continue;
+            }
+            let a = pcb_to_screen(t.a.0, t.a.1, canvas, &self.pcb, self.pcb_zoom);
+            let b = pcb_to_screen(t.b.0, t.b.1, canvas, &self.pcb, self.pcb_zoom);
+            let col = if t.layer == Layer::Top {
+                egui::Color32::from_rgb(0xc9, 0xa2, 0x27)
+            } else {
+                egui::Color32::from_rgb(0x60, 0x90, 0xd0)
+            };
+            let width = (t.width * s).max(1.0);
+            if self.sel_track == Some(i) {
+                ui.painter()
+                    .line_segment([a, b], egui::Stroke::new(width + 3.0, p.accent_strong));
+            }
+            ui.painter()
+                .line_segment([a, b], egui::Stroke::new(width, col));
+        }
+        for v in &self.pcb.vias {
+            let c = pcb_to_screen(v.x, v.y, canvas, &self.pcb, self.pcb_zoom);
+            ui.painter()
+                .circle_filled(c, (v.size * s / 2.0).max(2.0), p.text);
+            ui.painter()
+                .circle_filled(c, (v.drill * s / 2.0).max(1.0), p.code_bg);
+        }
+        if self.show_ratsnest {
+            for (a, b, _) in self.pcb.ratsnest() {
+                let a = pcb_to_screen(a.0, a.1, canvas, &self.pcb, self.pcb_zoom);
+                let b = pcb_to_screen(b.0, b.1, canvas, &self.pcb, self.pcb_zoom);
+                ui.painter()
+                    .line_segment([a, b], egui::Stroke::new(0.7_f32, p.faint));
+            }
+        }
+        if self.show_refs {
+            for f in &self.pcb.footprints {
+                let c = pcb_to_screen(f.x, f.y, canvas, &self.pcb, self.pcb_zoom);
+                ui.painter().text(
+                    c + egui::vec2(0.0, -3.0),
+                    egui::Align2::CENTER_BOTTOM,
+                    &f.reference,
+                    egui::FontId::proportional(8.5),
+                    p.text,
+                );
+            }
+        }
+        let resp = ui.interact(
+            canvas,
+            egui::Id::new("dev-board"),
+            egui::Sense::click_and_drag(),
+        );
+        let mut cursor_mm = None;
+        if let Some(pos) = resp.interact_pointer_pos() {
+            let (mx, my) = pcb_to_mm(pos, canvas, &self.pcb, self.pcb_zoom);
+            cursor_mm = Some((snap(mx, 1.25), snap(my, 1.25)));
+            match self.pcb_tool {
+                PcbTool::Select => {
+                    if resp.clicked() {
+                        if let Some((fi, pi)) = hit_pad(&self.pcb, (mx, my)) {
+                            self.sel_pad = Some((fi, pi));
+                            self.sel_fp = Some(fi);
+                            self.sel_track = None;
+                        } else if let Some(t) = hit_track(&self.pcb, (mx, my)) {
+                            self.sel_track = Some(t);
+                            self.sel_pad = None;
+                        } else {
+                            let mut best = None;
+                            for (i, f) in self.pcb.footprints.iter().enumerate() {
+                                let d = ((f.x - mx).powi(2) + (f.y - my).powi(2)).sqrt();
+                                if d < 10.0 && best.is_none_or(|(bd, _)| d < bd) {
+                                    best = Some((d, i));
+                                }
+                            }
+                            self.sel_fp = best.map(|(_, i)| i);
+                            self.sel_pad = None;
+                            self.sel_track = None;
+                        }
+                    }
+                    if resp.drag_started() {
+                        if let Some(i) = self.sel_fp {
+                            let f = &self.pcb.footprints[i];
+                            self.drag_fp = Some((i, pos, f.x, f.y));
+                        }
+                    }
+                    if resp.dragged() {
+                        if let Some((i, start, ox, oy)) = &self.drag_fp {
+                            let d = pos - *start;
+                            if let Some(f) = self.pcb.footprints.get_mut(*i) {
+                                f.x = snap(*ox + d.x / s, 1.25);
+                                f.y = snap(*oy + d.y / s, 1.25);
+                            }
+                        }
+                    }
+                    if resp.drag_stopped() {
+                        self.drag_fp = None;
+                    }
+                }
+                PcbTool::Route => {
+                    if resp.clicked() {
+                        let (sx, sy) = (snap(mx, 1.25), snap(my, 1.25));
+                        let pad = self.pcb.pad_worlds().into_iter().find(|(x, y, _, _)| {
+                            ((x - mx).powi(2) + (y - my).powi(2)).sqrt() < 3.0
+                        });
+                        if let Some((_, _, pad, _)) = pad {
+                            if !pad.net.is_empty() {
+                                self.route_net = pad.net.clone();
+                            }
+                        }
+                        match self.route_start {
+                            None => self.route_start = Some((sx, sy)),
+                            Some(a) => {
+                                self.pcb.tracks.push(Track {
+                                    a,
+                                    b: (sx, sy),
+                                    width: 0.25,
+                                    layer: self.pcb_layer,
+                                    net: self.route_net.clone(),
+                                });
+                                self.route_start = Some((sx, sy));
+                            }
+                        }
+                    }
+                    if resp.secondary_clicked() {
+                        self.route_start = None;
+                        self.route_net.clear();
+                    }
+                }
+                PcbTool::Via => {
+                    if resp.clicked() {
+                        let (x, y) = (snap(mx, 1.25), snap(my, 1.25));
+                        self.pcb.vias.push(Via {
+                            x,
+                            y,
+                            size: 0.8,
+                            drill: 0.4,
+                            net: self.route_net.clone(),
+                        });
+                    }
+                }
+                PcbTool::Delete => {
+                    if resp.clicked() {
+                        if let Some(t) = hit_track(&self.pcb, (mx, my)) {
+                            self.pcb.tracks.remove(t);
+                            self.sel_track = None;
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(a) = self.route_start {
+            let pa = pcb_to_screen(a.0, a.1, canvas, &self.pcb, self.pcb_zoom);
+            if let Some(pos) = resp.hover_pos() {
+                ui.painter()
+                    .line_segment([pa, pos], egui::Stroke::new(1.0_f32, p.accent_strong));
+            }
+        }
+        let srect =
+            egui::Rect::from_min_max(egui::pos2(full.min.x, full.max.y - status_h), full.max);
+        ui.scope_builder(egui::UiBuilder::new().max_rect(srect), |ui| {
+            let left = cursor_mm
+                .map(|(x, y)| format!("x {x:7.2}  y {y:7.2} mm · snap 1,25 mm"))
+                .unwrap_or_else(|| "x —  y — mm · snap 1,25 mm".into());
+            let layer = if self.pcb_layer == Layer::Top {
+                "F.Cu"
+            } else {
+                "B.Cu"
+            };
+            let (errors, warnings) = drc_summary(&self.drc);
+            crate::studios::chrome::status_bar(
+                ui,
+                &left,
+                &format!(
+                    "{layer} · {}×{} mm · {}% · {} trilhas · drc {errors}e/{warnings}a",
+                    self.pcb.width,
+                    self.pcb.height,
+                    (self.pcb_zoom * 100.0).round(),
+                    self.pcb.tracks.len()
+                ),
+                p,
+            );
+        });
+        ui.scope_builder(egui::UiBuilder::new().max_rect(side.shrink2(egui::vec2(2.0, 6.0))), |ui| {
+            crate::studios::chrome::panel_head(ui, Some(crate::icons::COMPONENT), "aparência", p);
+            crate::kit::section(ui, "camadas", p);
+            for (name, color, on) in [
+                ("F.Cu", egui::Color32::from_rgb(0xc9, 0xa2, 0x27), self.show_top),
+                ("B.Cu", egui::Color32::from_rgb(0x60, 0x90, 0xd0), self.show_bottom),
+                ("F.SilkS", egui::Color32::from_rgb(0xd9, 0xd4, 0xc5), self.show_refs),
+                ("Edge.Cuts", p.faint, self.show_grid),
+            ] {
+                ui.horizontal(|ui| {
+                    crate::studios::chrome::swatch(ui, color);
+                    ui.label(egui::RichText::new(name).size(11.0).color(p.text));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if crate::studios::chrome::eye(ui, on, p).clicked() {
+                            match name {
+                                "F.Cu" => self.show_top = !self.show_top,
+                                "B.Cu" => self.show_bottom = !self.show_bottom,
+                                "F.SilkS" => self.show_refs = !self.show_refs,
+                                _ => self.show_grid = !self.show_grid,
+                            }
+                        }
+                    });
+                });
+            }
+            crate::kit::section(ui, "sobreposições", p);
+            for (label, on) in [("ratsnest", &mut self.show_ratsnest), ("referências", &mut self.show_refs), ("grade", &mut self.show_grid)] {
+                ui.horizontal(|ui| {
+                    crate::kit::toggle(ui, on, p);
+                    ui.label(egui::RichText::new(label).size(10.5).color(p.muted));
+                });
+            }
+            ui.add(egui::Slider::new(&mut self.pcb_zoom, 0.5..=3.0).text("zoom"));
+            ui.separator();
+            crate::studios::chrome::panel_head(ui, Some(crate::icons::TARGET), "seleção", p);
+            if let Some(t) = self.sel_track {
+                let mut delete_track = false;
+                if let Some(track) = self.pcb.tracks.get_mut(t) {
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("trilha").size(10.0).color(p.faint));
+                        ui.label(egui::RichText::new(format!("{} → {}", fmt_pt(track.a), fmt_pt(track.b))).monospace().size(9.0).color(p.muted));
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("largura").size(10.0).color(p.faint));
+                        ui.add(egui::DragValue::new(&mut track.width).speed(0.01).range(0.1..=4.0).suffix(" mm"));
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("net").size(10.0).color(p.faint));
+                        ui.add(egui::TextEdit::singleline(&mut track.net).desired_width(90.0));
+                    });
+                    ui.horizontal(|ui| {
+                        if crate::kit::chip(ui, None, "F.Cu", track.layer == Layer::Top, p).clicked() {
+                            track.layer = Layer::Top;
+                        }
+                        if crate::kit::chip(ui, None, "B.Cu", track.layer == Layer::Bottom, p).clicked() {
+                            track.layer = Layer::Bottom;
+                        }
+                        if crate::kit::quiet(ui, Some(crate::icons::TRASH_2), "apagar", p).clicked() {
+                            delete_track = true;
+                        }
+                    });
+                }
+                if delete_track {
+                    self.pcb.tracks.remove(t);
+                    self.sel_track = None;
+                }
+            } else if let Some((fi, pi)) = self.sel_pad {
+                if let Some(f) = self.pcb.footprints.get(fi) {
+                    let reference = f.reference.clone();
+                    let number = f.pads.get(pi).map(|p| p.number.clone()).unwrap_or_default();
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("pad").size(10.0).color(p.faint));
+                        ui.label(egui::RichText::new(format!("{reference}.{number}")).monospace().size(10.0).color(p.text));
+                    });
+                }
+                if let Some(f) = self.pcb.footprints.get_mut(fi) {
+                    if let Some(pad) = f.pads.get_mut(pi) {
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new("net").size(10.0).color(p.faint));
+                            ui.add(egui::TextEdit::singleline(&mut pad.net).desired_width(90.0));
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new("tamanho").size(10.0).color(p.faint));
+                            ui.add(egui::DragValue::new(&mut pad.w).speed(0.05).range(0.4..=5.0));
+                            ui.add(egui::DragValue::new(&mut pad.h).speed(0.05).range(0.4..=5.0));
+                        });
+                    }
+                }
+            } else if let Some(i) = self.sel_fp {
+                if let Some(f) = self.pcb.footprints.get_mut(i) {
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("ref").size(10.0).color(p.faint));
+                        ui.add(egui::TextEdit::singleline(&mut f.reference).desired_width(55.0));
+                        ui.label(egui::RichText::new("x").size(10.0).color(p.faint));
+                        ui.add(egui::DragValue::new(&mut f.x).speed(0.5));
+                        ui.label(egui::RichText::new("y").size(10.0).color(p.faint));
+                        ui.add(egui::DragValue::new(&mut f.y).speed(0.5));
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("rot").size(10.0).color(p.faint));
+                        ui.add(egui::DragValue::new(&mut f.rotation).speed(1.0).suffix("°"));
+                        ui.label(egui::RichText::new(format!("{} pads", f.pads.len())).size(9.5).color(p.faint));
+                    });
+                }
+            } else {
+                ui.label(egui::RichText::new("clique num pad, trilha ou pegada").size(10.0).color(p.faint));
+            }
+            ui.label(egui::RichText::new(format!("{} pegadas · {} pads · {} trilhas · {} vias", self.pcb.footprints.len(), self.pcb.pad_worlds().len(), self.pcb.tracks.len(), self.pcb.vias.len())).size(10.0).color(p.faint));
+            ui.separator();
+            let (errors, warnings) = drc_summary(&self.drc);
+            ui.horizontal(|ui| {
+                crate::studios::chrome::panel_head(ui, Some(crate::icons::TRIANGLE_ALERT), "drc", p);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(egui::RichText::new(format!("{errors} erros · {warnings} avisos")).monospace().size(9.0).color(if errors > 0 { p.error } else { p.faint }));
+                });
+            });
+            if self.drc.is_empty() {
+                ui.label(egui::RichText::new("rode o DRC para conferir clearances e conexões.").size(10.0).color(p.faint));
+            }
+            egui::ScrollArea::vertical().id_salt("dev-drc").max_height(140.0).show(ui, |ui| {
+                for (i, e) in self.drc.iter().enumerate() {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(egui::RichText::new(format!("{}", i + 1)).monospace().size(8.5).color(p.faint));
+                        ui.label(egui::RichText::new(&e.text).size(9.5).color(if e.error { p.error } else { p.muted }));
+                    });
+                }
+            });
+            ui.label(egui::RichText::new("rota: clique no pad de origem, nos pontos e no pad de destino. botão direito termina. via fura a placa. kicad/gerber/svg saem em Dev/placas.").size(9.5).color(p.faint));
+        });
+    }
+}
+
+impl App {
+    pub(crate) fn dev_ui(&mut self, st: &mut Studio, ui: &mut egui::Ui) -> bool {
+        let p = self.palette;
+        let act = header(self, st, ui, "dev studio", "jogo, código e placa");
+        if act.back {
+            if let Some(root) = self.vault.as_ref().map(|v| v.root.clone()) {
+                st.dev.save(&root);
+            }
+            st.kind = crate::studios::Kind::Home;
+            return true;
+        }
+        if act.notes {
+            if let Some(root) = self.vault.as_ref().map(|v| v.root.clone()) {
+                st.dev.save(&root);
+            }
+            return false;
+        }
+        let Some(root) = self.vault.as_ref().map(|v| v.root.clone()) else {
+            return true;
+        };
+        st.dev.poll_run(ui.ctx());
+        ui.add_space(6.0);
+        let before = st.dev.mode;
+        ui.horizontal(|ui| {
+            ui.add_space(2.0);
+            let items = [
+                (crate::icons::PUZZLE, "jogo"),
+                (crate::icons::CODE, "código"),
+                (crate::icons::COMPONENT, "placa"),
+            ];
+            if let Some(i) = crate::kit::segmented(ui, &items, st.dev.mode.index(), p) {
+                st.dev.mode = Mode::from_index(i);
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if let Some(s) = &st.dev.status {
+                    ui.label(egui::RichText::new(s).size(9.5).color(p.faint));
+                }
+            });
+        });
+        if st.dev.mode != before {
+            st.dev.save(&root);
+        }
+        crate::kit::hairline(ui, p);
+        ui.add_space(2.0);
+        match st.dev.mode {
+            Mode::Jogo => st.dev.jogo(ui, &root, p),
+            Mode::Codigo => st.dev.codigo(ui, &root, p),
+            Mode::Placa => st.dev.placa(ui, &root, p),
+        }
+        true
+    }
+}
+
+fn script_stub(name: &str, kind: NodeKind) -> String {
+    let base = match kind {
+        NodeKind::Sprite => "Sprite2D",
+        NodeKind::Label => "Label",
+        NodeKind::Camera => "Camera2D",
+        NodeKind::Light => "PointLight2D",
+        NodeKind::Collision => "StaticBody2D",
+        NodeKind::Area => "Area2D",
+        NodeKind::Audio => "AudioStreamPlayer",
+        _ => "Node2D",
+    };
+    format!("extends {base}\n\n# {name} — gerado pelo techne dev\n\nfunc _ready() -> void:\n\tpass\n\nfunc _process(delta: float) -> void:\n\tpass\n")
+}
+
+fn slug(s: &str) -> String {
+    let mut out = String::new();
+    for c in s.chars() {
+        if c.is_ascii_alphanumeric() {
+            out.push(c.to_ascii_lowercase());
+        } else if c == ' ' || c == '-' || c == '_' {
+            if !out.ends_with('_') {
+                out.push('_');
+            }
+        }
+    }
+    let out = out.trim_matches('_').to_string();
+    if out.is_empty() {
+        "script".into()
+    } else {
+        out
+    }
+}
+
+fn file_icon(path: &str) -> &'static str {
+    match text::Lang::from_path(path) {
+        Lang::Plain => crate::icons::FILE,
+        _ => crate::icons::FILE_TEXT,
+    }
+}
+
+fn node_color(kind: NodeKind, p: Palette) -> egui::Color32 {
+    match kind {
+        NodeKind::Sprite => p.accent_strong,
+        NodeKind::Label => p.text,
+        NodeKind::Camera => p.muted,
+        NodeKind::Light => egui::Color32::from_rgb(0xc9, 0xa2, 0x27),
+        NodeKind::Collision => p.error,
+        NodeKind::Area => p.accent,
+        NodeKind::Audio => egui::Color32::from_rgb(0x7f, 0xa8, 0x92),
+        NodeKind::Script => p.accent_strong,
+        NodeKind::Node2D => p.muted,
+    }
+}
+
+fn dashed_rect(painter: &egui::Painter, r: egui::Rect, stroke: egui::Stroke) {
+    let pts = [
+        r.left_top(),
+        r.right_top(),
+        r.right_bottom(),
+        r.left_bottom(),
+        r.left_top(),
+    ];
+    painter.extend(egui::Shape::dashed_line(&pts, stroke, 5.0, 4.0));
+}
+
+fn dashed_circle(painter: &egui::Painter, center: egui::Pos2, radius: f32, stroke: egui::Stroke) {
+    let mut pts = Vec::new();
+    for i in 0..=28 {
+        let a = i as f32 * std::f32::consts::TAU / 28.0;
+        pts.push(center + egui::vec2(a.cos() * radius, a.sin() * radius));
+    }
+    painter.extend(egui::Shape::dashed_line(&pts, stroke, 5.0, 4.0));
+}
+
+/// A glyph menu: frameless like the rest of the house chrome.
+fn glyph_menu(
+    ui: &mut egui::Ui,
+    glyph: &str,
+    tip: &str,
+    p: Palette,
+    content: impl FnOnce(&mut egui::Ui),
+) {
+    ui.scope(|ui| {
+        let w = &mut ui.style_mut().visuals.widgets;
+        for s in [&mut w.inactive, &mut w.hovered, &mut w.active, &mut w.open] {
+            s.bg_stroke = egui::Stroke::NONE;
+        }
+        w.inactive.weak_bg_fill = egui::Color32::TRANSPARENT;
+        w.hovered.weak_bg_fill = p.bg_hover;
+        w.active.weak_bg_fill = p.bg_active;
+        w.open.weak_bg_fill = p.bg_hover;
+        let r = ui.menu_button(crate::kit::icon(glyph, 14.0).color(p.muted), content);
+        if !tip.is_empty() {
+            r.response.on_hover_text(tip);
+        }
+    });
+}
+
+/// The layer/DRC helpers are pure so the tests can prove them without a GPU.
+fn drc_summary(errors: &[DrcError]) -> (usize, usize) {
+    let e = errors.iter().filter(|e| e.error).count();
+    (e, errors.len() - e)
+}
+
+fn hit_track(pcb: &Pcb, p: (f32, f32)) -> Option<usize> {
+    let mut best: Option<(f32, usize)> = None;
+    for (i, t) in pcb.tracks.iter().enumerate() {
+        let d = dist_seg(p, t.a, t.b);
+        if d < 1.5 && best.is_none_or(|(bd, _)| d < bd) {
+            best = Some((d, i));
+        }
+    }
+    best.map(|(_, i)| i)
+}
+
+fn hit_pad(pcb: &Pcb, p: (f32, f32)) -> Option<(usize, usize)> {
+    for (fi, f) in pcb.footprints.iter().enumerate() {
+        for (pi, pad) in f.pads.iter().enumerate() {
+            let (x, y) = f.pad_world(pad);
+            if ((x - p.0).powi(2) + (y - p.1).powi(2)).sqrt() < 3.0 {
+                return Some((fi, pi));
+            }
+        }
+    }
+    None
+}
+
+fn fmt_pt(p: (f32, f32)) -> String {
+    format!("{:.1},{:.1}", p.0, p.1)
+}
+
+fn walk(root: &Path, dir: &Path, depth: usize, out: &mut Vec<String>) {
+    if depth > 5 || out.len() > 2000 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for e in entries.flatten() {
+        let name = e.file_name().to_string_lossy().to_string();
+        if name.starts_with('.')
+            || matches!(
+                name.as_str(),
+                "target" | "node_modules" | "dist" | "build" | ".git"
+            )
+        {
+            continue;
+        }
+        let path = e.path();
+        if path.is_dir() {
+            walk(root, &path, depth + 1, out);
+        } else if let Ok(rel) = path.strip_prefix(root) {
+            out.push(rel.to_string_lossy().replace('\\', "/"));
         }
     }
 }
 
-fn walk(root: &Path, dir: &Path, depth: usize, out: &mut Vec<String>) {
-    if depth > 5 || out.len() > 2000 { return; }
-    let Ok(entries) = std::fs::read_dir(dir) else { return };
-    for e in entries.flatten() {
-        let name = e.file_name().to_string_lossy().to_string();
-        if name.starts_with('.') || matches!(name.as_str(), "target" | "node_modules" | "dist" | "build" | ".git") { continue; }
-        let path = e.path();
-        if path.is_dir() { walk(root, &path, depth + 1, out); }
-        else if let Ok(rel) = path.strip_prefix(root) { out.push(rel.to_string_lossy().replace('\\', "/")); }
-    }
+fn snap(v: f32, step: f32) -> f32 {
+    (v / step).round() * step
 }
 
-fn snap(v: f32, step: f32) -> f32 { (v / step).round() * step }
+/// The page is taller than the content of some workspaces; a studio should
+/// fill the sheet, not stop at its last widget.
+fn fill_rect(ui: &egui::Ui) -> egui::Rect {
+    let mut r = ui.available_rect_before_wrap();
+    let bottom = ui.ctx().content_rect().bottom() - 14.0;
+    if bottom.is_finite() && bottom > r.min.y {
+        r.max.y = bottom;
+    }
+    r
+}
 
 fn sch_scale(rect: egui::Rect, zoom: f32) -> f32 {
     (rect.width() / 120.0).min(rect.height() / 80.0) * 0.9 * zoom
@@ -402,7 +4348,13 @@ fn rot_pt(x: f32, y: f32, deg: i32) -> (f32, f32) {
 }
 
 /// The KiCad-ish glyph of a component: thin strokes, pin dots, no fills.
-fn draw_symbol(painter: &egui::Painter, comp: &Comp, rect: egui::Rect, zoom: f32, color: egui::Color32) {
+fn draw_symbol(
+    painter: &egui::Painter,
+    comp: &Comp,
+    rect: egui::Rect,
+    zoom: f32,
+    color: egui::Color32,
+) {
     let s = sch_scale(rect, zoom);
     let c = sch_to_screen(comp.x, comp.y, rect, zoom);
     let xf = |x: f32, y: f32| {
@@ -416,14 +4368,34 @@ fn draw_symbol(painter: &egui::Painter, comp: &Comp, rect: egui::Rect, zoom: f32
         painter.add(egui::Shape::line(v, stroke));
     };
     match comp.symbol {
-        Symbol::Resistor => line(&[(-5.0, 0.0), (-3.4, 0.0), (-2.8, -2.0), (-1.4, 2.0), (0.0, -2.0), (1.4, 2.0), (2.8, -2.0), (3.4, 0.0), (5.0, 0.0)]),
+        Symbol::Resistor => line(&[
+            (-5.0, 0.0),
+            (-3.4, 0.0),
+            (-2.8, -2.0),
+            (-1.4, 2.0),
+            (0.0, -2.0),
+            (1.4, 2.0),
+            (2.8, -2.0),
+            (3.4, 0.0),
+            (5.0, 0.0),
+        ]),
         Symbol::Capacitor => {
             line(&[(-5.0, 0.0), (-1.4, 0.0)]);
             line(&[(1.4, 0.0), (5.0, 0.0)]);
             line(&[(-1.4, -3.2), (-1.4, 3.2)]);
             line(&[(1.4, -3.2), (1.4, 3.2)]);
         }
-        Symbol::Inductor => line(&[(-5.0, 0.0), (-3.2, 0.0), (-2.4, -2.2), (-1.2, 0.0), (0.0, -2.2), (1.2, 0.0), (2.4, -2.2), (3.2, 0.0), (5.0, 0.0)]),
+        Symbol::Inductor => line(&[
+            (-5.0, 0.0),
+            (-3.2, 0.0),
+            (-2.4, -2.2),
+            (-1.2, 0.0),
+            (0.0, -2.2),
+            (1.2, 0.0),
+            (2.4, -2.2),
+            (3.2, 0.0),
+            (5.0, 0.0),
+        ]),
         Symbol::Diode | Symbol::Led => {
             line(&[(-5.0, 0.0), (-2.2, 0.0)]);
             line(&[(2.2, 0.0), (5.0, 0.0)]);
@@ -463,7 +4435,23 @@ fn draw_symbol(painter: &egui::Painter, comp: &Comp, rect: egui::Rect, zoom: f32
         }
     }
     for (_, px, py) in comp.pins() {
-        painter.circle_filled(sch_to_screen(px, py, rect, zoom), (1.7 * s * 0.25).clamp(1.4, 3.0), color);
+        painter.circle_filled(
+            sch_to_screen(px, py, rect, zoom),
+            (1.7 * s * 0.25).clamp(1.4, 3.0),
+            color,
+        );
+    }
+}
+
+fn default_value(sym: Symbol) -> String {
+    match sym {
+        Symbol::Resistor => "1k".into(),
+        Symbol::Capacitor => "100n".into(),
+        Symbol::Inductor => "10u".into(),
+        Symbol::Diode | Symbol::Led => "1N4148".into(),
+        Symbol::Source => "5V".into(),
+        Symbol::Ground => "GND".into(),
+        Symbol::Ic => "CI".into(),
     }
 }
 
@@ -486,958 +4474,21 @@ fn pcb_to_mm(p: egui::Pos2, rect: egui::Rect, pcb: &Pcb, zoom: f32) -> (f32, f32
     ((p.x - o.x) / s, (p.y - o.y) / s)
 }
 
-impl App {
-    pub(crate) fn dev_ui(&mut self, st: &mut Studio, ui: &mut egui::Ui) -> bool {
-        let p = self.palette;
-        let act = header(self, st, ui, "dev studio", "esquema, placa, código e simulação");
-        if act.back {
-            if let Some(root) = self.vault.as_ref().map(|v| v.root.clone()) { st.dev.save(&root); }
-            st.kind = crate::studios::Kind::Home;
-            return true;
-        }
-        if act.notes {
-            if let Some(root) = self.vault.as_ref().map(|v| v.root.clone()) { st.dev.save(&root); }
-            return false;
-        }
-        let Some(root) = self.vault.as_ref().map(|v| v.root.clone()) else { return true };
-        st.dev.poll_run(ui.ctx());
-        ui.add_space(6.0);
-        let tabs = [(crate::icons::CODE, "projeto", Tab::Code), (crate::icons::ZAP, "esquema", Tab::Schematic), (crate::icons::COMPONENT, "placa", Tab::Board), (crate::icons::SIGMA, "simulação", Tab::Sim), (crate::icons::GRID_2X2, "motor", Tab::Motor), (crate::icons::SUN, "jogo", Tab::Game)];
-        let sel = tabs.iter().position(|t| t.2 == st.dev.tab).unwrap_or(0);
-        let items: Vec<(&str, &str)> = tabs.iter().map(|t| (t.0, t.1)).collect();
-        ui.horizontal(|ui| {
-            if let Some(i) = crate::kit::tabs(ui, &items, sel, p) {
-                st.dev.tab = tabs[i].2;
-            }
-            if let Some(s) = &st.dev.status {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(egui::RichText::new(s).size(11.0).color(p.faint));
-                });
-            }
-        });
-        crate::kit::hairline(ui, p);
-        ui.add_space(4.0);
-        match st.dev.tab {
-            Tab::Code => self.dev_code(st, ui),
-            Tab::Schematic => self.dev_schematic(st, ui, &root),
-            Tab::Board => self.dev_board(st, ui, &root),
-            Tab::Sim => self.dev_sim(st, ui),
-            Tab::Motor => self.dev_motor(st, ui),
-            Tab::Game => self.dev_game(st, ui, &root),
-        }
-        true
-    }
-
-    fn dev_code(&mut self, st: &mut Studio, ui: &mut egui::Ui) {
-        let p = self.palette;
-        let full = ui.available_rect_before_wrap();
-        let left = egui::Rect::from_min_max(full.min, egui::pos2(full.min.x + 250.0, full.max.y));
-        let right = egui::Rect::from_min_max(egui::pos2(left.max.x + 8.0, full.min.y), full.max);
-        ui.painter().vline(left.max.x + 4.0, full.y_range(), egui::Stroke::new(1.0_f32, p.border));
-        let mut open = None;
-        let mut pick_folder = false;
-        ui.scope_builder(egui::UiBuilder::new().max_rect(left.shrink2(egui::vec2(4.0, 6.0))), |ui| {
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("projeto").font(crate::kit::medium(12.0)).color(p.text));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if crate::kit::icon_button(ui, crate::icons::FOLDER_OPEN, "abrir pasta", false, p).clicked() { pick_folder = true; }
-                });
-            });
-            if let Some(f) = &st.dev.folder { ui.label(egui::RichText::new(f.to_string_lossy()).size(10.5).color(p.faint)); }
-            else { ui.label(egui::RichText::new("nenhuma pasta aberta").size(11.5).color(p.faint)); }
-            ui.horizontal(|ui| {
-                ui.add(egui::TextEdit::singleline(&mut st.dev.new_file).hint_text("novo arquivo").desired_width(130.0));
-                if crate::kit::quiet(ui, Some(crate::icons::FILE_PLUS), "criar", p).clicked() { st.dev.new_file(); }
-            });
-            egui::ScrollArea::vertical().id_salt("dev-files").auto_shrink([false, false]).show(ui, |ui| {
-                for f in &st.dev.files {
-                    let sel = st.dev.open.as_deref() == Some(f.as_str());
-                    if crate::kit::Row::new(f).icon(crate::icons::FILE_TEXT).selected(sel).show(ui, p).clicked() { open = Some(f.clone()); }
-                }
-            });
-        });
-        if pick_folder {
-            if let Some(dir) = rfd::FileDialog::new().set_title("Abrir pasta do projeto").pick_folder() {
-                st.dev.folder = Some(dir);
-                st.dev.open = None;
-                st.dev.list_files();
-                st.dev.save(&self.vault.as_ref().map(|v| v.root.clone()).unwrap_or_default());
-            }
-        }
-        if let Some(rel) = open { st.dev.open_file(&rel); }
-        ui.scope_builder(egui::UiBuilder::new().max_rect(right.shrink2(egui::vec2(4.0, 6.0))), |ui| {
-            if st.dev.open.is_none() {
-                ui.vertical_centered(|ui| {
-                    ui.add_space(ui.available_height() * 0.2);
-                    ui.label(crate::kit::icon(crate::icons::CODE, 34.0).color(p.faint));
-                    ui.add_space(12.0);
-                    ui.label(egui::RichText::new(if st.dev.folder.is_some() { "Escolha um arquivo à esquerda" } else { "Abra uma pasta e escolha um arquivo" }).font(crate::kit::medium(17.0)).color(p.text));
-                    ui.add_space(4.0);
-                    ui.label(egui::RichText::new("O editor é de texto puro. O botão executar roda o comando no terminal do projeto.").size(12.5).color(p.muted));
-                });
-                return;
-            }
-            let name = st.dev.open.clone().unwrap_or_default();
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new(&name).font(crate::kit::medium(13.0)).color(p.text));
-                if st.dev.dirty { ui.label(egui::RichText::new("· não salvo").size(11.0).color(p.accent_strong)); }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if crate::kit::quiet(ui, Some(crate::icons::SAVE), "salvar", p).clicked() { st.dev.save_file(); }
-                    if crate::kit::quiet(ui, Some(crate::icons::PLAY), "executar", p).clicked() { st.dev.run(); }
-                    ui.add(egui::TextEdit::singleline(&mut st.dev.command).desired_width(160.0).font(egui::TextStyle::Monospace));
-                });
-            });
-            let out_h = if st.dev.output.is_empty() { 0.0 } else { 130.0 };
-            let editor_h = (ui.available_height() - out_h - 6.0).max(80.0);
-            egui::ScrollArea::both().id_salt("dev-editor").auto_shrink([false, false]).max_height(editor_h).show(ui, |ui| {
-                let r = ui.add(egui::TextEdit::multiline(&mut st.dev.text).font(egui::TextStyle::Monospace).code_editor().desired_width(f32::INFINITY).desired_rows(30));
-                if r.changed() { st.dev.dirty = st.dev.text != st.dev.saved; }
-            });
-            if !st.dev.output.is_empty() {
-                ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("saída").font(crate::kit::medium(11.0)).color(p.text));
-                    if crate::kit::quiet(ui, Some(crate::icons::TRASH_2), "limpar", p).clicked() { st.dev.output.clear(); }
-                });
-                egui::ScrollArea::vertical().id_salt("dev-out").stick_to_bottom(true).max_height(110.0).show(ui, |ui| {
-                    ui.add(egui::Label::new(egui::RichText::new(&st.dev.output).monospace().size(11.0)).wrap());
-                });
-            }
-        });
-    }
-
-    fn dev_schematic(&mut self, st: &mut Studio, ui: &mut egui::Ui, root: &Path) {
-        let p = self.palette;
-        let mut save_tsch = false;
-        let mut open_tsch = false;
-        let mut export: Option<&str> = None;
-        let mut update = false;
-        ui.horizontal(|ui| {
-            ui.add_space(2.0);
-            crate::studios::chrome::menu(ui, "arquivo", p, |ui| {
-                if crate::kit::menu_item(ui, crate::icons::SAVE, "salvar .tsch", p) { save_tsch = true; ui.close(); }
-                if crate::kit::menu_item(ui, crate::icons::FOLDER_OPEN, "abrir .tsch", p) { open_tsch = true; ui.close(); }
-                crate::kit::menu_sep(ui, p);
-                if crate::kit::menu_item(ui, crate::icons::TABLE, "netlist CSV (Altium/Proteus)", p) { export = Some("csv"); ui.close(); }
-                if crate::kit::menu_item(ui, crate::icons::SIGMA, "netlist SPICE", p) { export = Some("spice"); ui.close(); }
-            });
-            crate::studios::chrome::menu(ui, "esquema", p, |ui| {
-                if crate::kit::menu_item(ui, crate::icons::REFRESH_CW, "atualizar placa a partir do esquema", p) { update = true; ui.close(); }
-                if crate::kit::menu_item(ui, crate::icons::TRASH_2, "limpar fios", p) { st.dev.schematic.wires.clear(); ui.close(); }
-            });
-            crate::studios::chrome::menu(ui, "ver", p, |ui| {
-                if crate::kit::menu_item(ui, crate::icons::MAXIMIZE, "zoom 100%", p) { st.dev.sch_zoom = 1.0; ui.close(); }
-            });
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.add_space(4.0);
-                if crate::kit::primary(ui, "atualizar placa", p).clicked() { update = true; }
-                ui.label(egui::RichText::new(format!("{} comp · {} redes · {} fios", st.dev.schematic.comps.len(), st.dev.schematic.netlist().nets.len(), st.dev.schematic.wires.len())).monospace().size(9.5).color(p.faint));
-            });
-        });
-        crate::kit::hairline(ui, p);
-        ui.horizontal_wrapped(|ui| {
-            ui.add_space(2.0);
-            for (sym, label) in [(Symbol::Resistor, "R"), (Symbol::Capacitor, "C"), (Symbol::Inductor, "L"), (Symbol::Diode, "D"), (Symbol::Led, "LED"), (Symbol::Source, "V"), (Symbol::Ground, "GND"), (Symbol::Ic, "IC")] {
-                let on = st.dev.sch_tool == SchTool::Place(sym);
-                if crate::kit::chip(ui, Some(crate::icons::COMPONENT), label, on, p).clicked() {
-                    st.dev.sch_tool = if on { SchTool::Select } else { SchTool::Place(sym) };
-                }
-            }
-            ui.separator();
-            ui.label(egui::RichText::new("rótulo").size(10.0).color(p.faint));
-            ui.add(egui::TextEdit::singleline(&mut st.dev.label_text).hint_text("GND").desired_width(64.0));
-            if crate::kit::quiet(ui, Some(crate::icons::PLUS), "colocar", p).clicked() {
-                let text = st.dev.label_text.trim().to_string();
-                if !text.is_empty() {
-                    st.dev.schematic.labels.push(Label { text: text.clone(), x: 50.0, y: 50.0 });
-                    st.dev.label_text.clear();
-                    st.dev.status = Some(format!("Rótulo {text} posto no centro; arraste-o se quiser."));
-                }
-            }
-        });
-        crate::kit::hairline(ui, p);
-        if save_tsch {
-            let content = serde_json::to_value(&st.dev.schematic).unwrap_or_default();
-            let mut pkg = Package::new(NativeKind::Schematic, "esquema", content);
-            pkg = pkg.with_source("Dev/esquema.tsch");
-            match pkg.save(&root.join("Dev/esquema.tsch")) {
-                Ok(()) => st.dev.status = Some("Salvo em Dev/esquema.tsch".into()),
-                Err(e) => st.dev.status = Some(e),
-            }
-        }
-        if open_tsch {
-            if let Some(f) = rfd::FileDialog::new().add_filter("Techne esquema", &["tsch"]).pick_file() {
-                match Package::load(&f).and_then(|p| serde_json::from_value::<Schematic>(p.content).map_err(|e| e.to_string())) {
-                    Ok(s) => { st.dev.schematic = s; st.dev.sel_comp = None; st.dev.status = Some(format!("Aberto: {}", f.display())); }
-                    Err(e) => st.dev.status = Some(e),
-                }
-            }
-        }
-        if let Some(k) = export {
-            let (rel, text) = if k == "csv" { ("Dev/netlist.csv", st.dev.schematic.to_csv()) } else { ("Dev/esquema.cir", st.dev.schematic.to_spice()) };
-            match std::fs::write(root.join(rel), text) { Ok(()) => st.dev.status = Some(format!("Salvo em {rel}")), Err(e) => st.dev.status = Some(e.to_string()) }
-        }
-        if update { st.dev.update_pcb(); st.dev.save(root); st.dev.status = Some("Placa atualizada a partir do esquema.".into()); }
-
-        let full = ui.available_rect_before_wrap();
-        let status_h = 20.0;
-        let body = egui::Rect::from_min_max(full.min, egui::pos2(full.max.x, (full.max.y - status_h).max(full.min.y + 120.0)));
-        let rail_w = 34.0;
-        let side_w = 236.0;
-        let rail = egui::Rect::from_min_max(body.min, egui::pos2(body.min.x + rail_w, body.max.y));
-        let side = egui::Rect::from_min_max(egui::pos2(body.max.x - side_w, body.min.y), body.max);
-        let canvas = egui::Rect::from_min_max(egui::pos2(rail.max.x + 4.0, body.min.y), egui::pos2(side.min.x - 6.0, body.max.y));
-        ui.painter().vline(rail.max.x + 2.0, body.y_range(), egui::Stroke::new(1.0_f32, p.border));
-        ui.painter().vline(side.min.x - 3.0, body.y_range(), egui::Stroke::new(1.0_f32, p.border));
-        let active = match st.dev.sch_tool { SchTool::Select => 0, SchTool::Wire => 1, SchTool::Rotate => 2, SchTool::Delete => 3, SchTool::Place(_) => 0 };
-        let mut rail_click = None;
-        ui.scope_builder(egui::UiBuilder::new().max_rect(rail), |ui| {
-            rail_click = crate::studios::chrome::tool_rail(ui, &[
-                (crate::icons::MOUSE_POINTER_2, "selecionar"),
-                (crate::icons::SPLINE, "fio"),
-                (crate::icons::ROTATE_CW, "girar"),
-                (crate::icons::TRASH_2, "apagar"),
-            ], Some(active), p);
-        });
-        if let Some(i) = rail_click {
-            st.dev.sch_tool = match i { 1 => SchTool::Wire, 2 => SchTool::Rotate, 3 => SchTool::Delete, _ => SchTool::Select };
-        }
-
-        ui.painter().rect_filled(canvas, 4.0, p.code_bg);
-        if st.dev.show_grid {
-            let s = sch_scale(canvas, st.dev.sch_zoom);
-            let grid = egui::Color32::from_rgba_unmultiplied(p.faint.r(), p.faint.g(), p.faint.b(), 46);
-            let o = sch_origin(canvas, s);
-            let mut x = 0.0;
-            while x <= 120.0 {
-                let gx = o.x + x * s;
-                ui.painter().vline(gx, canvas.y_range(), egui::Stroke::new(0.6_f32, grid));
-                x += 2.5;
-            }
-            let mut y = 0.0;
-            while y <= 80.0 {
-                let gy = o.y + y * s;
-                ui.painter().hline(canvas.x_range(), gy, egui::Stroke::new(0.6_f32, grid));
-                y += 2.5;
-            }
-        }
-        for w in &st.dev.schematic.wires {
-            let a = sch_to_screen(w.a.0, w.a.1, canvas, st.dev.sch_zoom);
-            let b = sch_to_screen(w.b.0, w.b.1, canvas, st.dev.sch_zoom);
-            ui.painter().line_segment([a, b], egui::Stroke::new(1.4_f32, egui::Color32::from_rgb(0x7f, 0xa8, 0x92)));
-        }
-        for (i, c) in st.dev.schematic.comps.iter().enumerate() {
-            let sel = st.dev.sel_comp == Some(i);
-            draw_symbol(ui.painter(), c, canvas, st.dev.sch_zoom, if sel { p.accent_strong } else { p.text });
-            let center = sch_to_screen(c.x, c.y, canvas, st.dev.sch_zoom);
-            let off = 5.0 * sch_scale(canvas, st.dev.sch_zoom) + 4.0;
-            let color = if sel { p.accent_strong } else { p.muted };
-            match c.symbol {
-                Symbol::Ground => {
-                    ui.painter().text(center + egui::vec2(0.0, off), egui::Align2::CENTER_TOP, &c.reference, egui::FontId::proportional(9.0), color);
-                }
-                _ => {
-                    ui.painter().text(center - egui::vec2(0.0, off), egui::Align2::CENTER_BOTTOM, &c.reference, egui::FontId::proportional(9.0), color);
-                    if !c.value.is_empty() {
-                        ui.painter().text(center + egui::vec2(0.0, off), egui::Align2::CENTER_TOP, &c.value, egui::FontId::proportional(9.0), color);
-                    }
-                }
-            }
-        }
-        for l in &st.dev.schematic.labels {
-            let pos = sch_to_screen(l.x, l.y, canvas, st.dev.sch_zoom);
-            ui.painter().text(pos + egui::vec2(7.0, -7.0), egui::Align2::LEFT_BOTTOM, &l.text, egui::FontId::monospace(9.0), p.accent);
-        }
-        if let Some(a) = st.dev.wire_start {
-            let pa = sch_to_screen(a.0, a.1, canvas, st.dev.sch_zoom);
-            if let Some(pos) = ui.input(|i| i.pointer.hover_pos()) {
-                ui.painter().line_segment([pa, pos], egui::Stroke::new(1.0_f32, p.accent_strong));
-            }
-        }
-
-        let resp = ui.interact(canvas, egui::Id::new("dev-schematic"), egui::Sense::click_and_drag());
-        let mut cursor_mm = None;
-        if let Some(pos) = resp.interact_pointer_pos() {
-            let (mx, my) = sch_to_mm(pos, canvas, st.dev.sch_zoom);
-            let (sx, sy) = (snap(mx, 2.5), snap(my, 2.5));
-            cursor_mm = Some((sx, sy));
-            match st.dev.sch_tool {
-                SchTool::Select => {
-                    if resp.clicked() {
-                        let mut best = None;
-                        for (i, c) in st.dev.schematic.comps.iter().enumerate() {
-                            let d = ((c.x - mx).powi(2) + (c.y - my).powi(2)).sqrt();
-                            if d < 9.0 && best.is_none_or(|(bd, _): (f32, usize)| d < bd) { best = Some((d, i)); }
-                        }
-                        st.dev.sel_comp = best.map(|(_, i)| i);
-                    }
-                    if resp.drag_started() {
-                        let mut best: Option<(f32, usize)> = None;
-                        for (i, c) in st.dev.schematic.comps.iter().enumerate() {
-                            let d = ((c.x - mx).powi(2) + (c.y - my).powi(2)).sqrt();
-                            if d < 9.0 && best.is_none_or(|(bd, _)| d < bd) { best = Some((d, i)); }
-                        }
-                        if let Some((_, i)) = best { st.dev.sel_comp = Some(i); }
-                        if let Some(i) = st.dev.sel_comp {
-                            let (ox, oy) = (st.dev.schematic.comps[i].x, st.dev.schematic.comps[i].y);
-                            st.dev.drag_comp = Some((i, pos, ox, oy));
-                        }
-                    }
-                    if resp.dragged() {
-                        if let Some((i, start, ox, oy)) = &st.dev.drag_comp {
-                            let d = pos - *start;
-                            let s = sch_scale(canvas, st.dev.sch_zoom);
-                            if let Some(c) = st.dev.schematic.comps.get_mut(*i) {
-                                c.x = snap(*ox + d.x / s, 1.25);
-                                c.y = snap(*oy + d.y / s, 1.25);
-                            }
-                        }
-                    }
-                    if resp.drag_stopped() { st.dev.drag_comp = None; }
-                }
-                SchTool::Place(symbol) => {
-                    if resp.clicked() {
-                        let i = st.dev.schematic.add(symbol, sx, sy);
-                        st.dev.sel_comp = Some(i);
-                    }
-                }
-                SchTool::Wire => {
-                    if resp.clicked() {
-                        match st.dev.wire_start {
-                            None => st.dev.wire_start = Some((sx, sy)),
-                            Some(a) => {
-                                st.dev.schematic.wires.push(Wire { a, b: (sx, sy) });
-                                st.dev.wire_start = Some((sx, sy));
-                            }
-                        }
-                    }
-                    if resp.secondary_clicked() { st.dev.wire_start = None; }
-                }
-                SchTool::Rotate => {
-                    if resp.clicked() {
-                        let mut best: Option<(f32, usize)> = None;
-                        for (i, c) in st.dev.schematic.comps.iter().enumerate() {
-                            let d = ((c.x - mx).powi(2) + (c.y - my).powi(2)).sqrt();
-                            if d < 9.0 && best.is_none_or(|(bd, _)| d < bd) { best = Some((d, i)); }
-                        }
-                        let target = best.map(|(_, i)| i).or(st.dev.sel_comp);
-                        if let Some(i) = target {
-                            st.dev.sel_comp = Some(i);
-                            if let Some(c) = st.dev.schematic.comps.get_mut(i) { c.rotation = (c.rotation + 90) % 360; }
-                        }
-                    }
-                }
-                SchTool::Delete => {
-                    if resp.clicked() {
-                        let mut best: Option<(f32, usize)> = None;
-                        for (i, c) in st.dev.schematic.comps.iter().enumerate() {
-                            let d = ((c.x - mx).powi(2) + (c.y - my).powi(2)).sqrt();
-                            if d < 9.0 && best.is_none_or(|(bd, _)| d < bd) { best = Some((d, i)); }
-                        }
-                        if let Some((_, i)) = best { st.dev.schematic.comps.remove(i); st.dev.sel_comp = None; }
-                        else {
-                            let mut wi = None;
-                            for (i, w) in st.dev.schematic.wires.iter().enumerate() {
-                                if dist_seg((mx, my), w.a, w.b) < 1.5 { wi = Some(i); break; }
-                            }
-                            if let Some(i) = wi { st.dev.schematic.wires.remove(i); }
-                        }
-                    }
-                }
-            }
-        }
-        let hint = match st.dev.sch_tool {
-            SchTool::Select => "selecionar · arraste para mover",
-            SchTool::Place(_) => "clique para colocar o componente",
-            SchTool::Wire => "clique nos pontos do fio · direito termina",
-            SchTool::Rotate => "clique num componente para girar 90°",
-            SchTool::Delete => "clique num componente ou fio para apagar",
-        };
-        let srect = egui::Rect::from_min_max(egui::pos2(full.min.x, full.max.y - status_h), full.max);
-        ui.scope_builder(egui::UiBuilder::new().max_rect(srect), |ui| {
-            let left = cursor_mm.map(|(x, y)| format!("x {x:7.2}  y {y:7.2} mm · grade 2,5 mm")).unwrap_or_else(|| "x —  y — mm · grade 2,5 mm".into());
-            crate::studios::chrome::status_bar(ui, &left, &format!("esquema · {hint}"), p);
-        });
-
-        ui.scope_builder(egui::UiBuilder::new().max_rect(side.shrink2(egui::vec2(2.0, 6.0))), |ui| {
-            crate::studios::chrome::panel_head(ui, Some(crate::icons::TARGET), "propriedades", p);
-            if let Some(i) = st.dev.sel_comp {
-                if let Some(c) = st.dev.schematic.comps.get_mut(i) {
-                    ui.horizontal(|ui| { ui.label(egui::RichText::new("ref").size(10.0).color(p.faint)); ui.add(egui::TextEdit::singleline(&mut c.reference).desired_width(56.0)); });
-                    ui.horizontal(|ui| { ui.label(egui::RichText::new("valor").size(10.0).color(p.faint)); ui.add(egui::TextEdit::singleline(&mut c.value).desired_width(84.0)); });
-                    ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new("x").size(10.0).color(p.faint));
-                        ui.add(egui::DragValue::new(&mut c.x).speed(0.5));
-                        ui.label(egui::RichText::new("y").size(10.0).color(p.faint));
-                        ui.add(egui::DragValue::new(&mut c.y).speed(0.5));
-                        if crate::kit::quiet(ui, Some(crate::icons::ROTATE_CW), "90°", p).clicked() { c.rotation = (c.rotation + 90) % 360; }
-                    });
-                }
-            } else {
-                ui.label(egui::RichText::new("escolha um componente no esquema").size(10.5).color(p.faint));
-            }
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                crate::studios::chrome::panel_head(ui, Some(crate::icons::NETWORK), "netlist", p);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(egui::RichText::new(format!("{}", st.dev.schematic.netlist().nets.len())).monospace().size(9.5).color(p.faint));
-                });
-            });
-            egui::ScrollArea::vertical().id_salt("dev-nets").max_height((ui.available_height() - 70.0).max(80.0)).show(ui, |ui| {
-                for n in st.dev.schematic.netlist().nets {
-                    let pins = n.pins.iter().map(|(r, p)| format!("{r}.{p}")).collect::<Vec<_>>().join(", ");
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(egui::RichText::new(&n.name).size(10.5).color(if n.name == "GND" { p.muted } else { p.text }));
-                        ui.label(egui::RichText::new(pins).monospace().size(9.0).color(p.faint));
-                    });
-                }
-                if st.dev.schematic.labels.is_empty() {
-                    ui.add_space(4.0);
-                    ui.label(egui::RichText::new("Um rótulo (GND, VCC) liga fios e pinos pelo nome, como no KiCad.").size(9.5).color(p.faint));
-                }
-            });
-            ui.add(egui::Slider::new(&mut st.dev.sch_zoom, 0.5..=2.5).text("zoom"));
-            if let Some(s) = &st.dev.status {
-                ui.add_space(4.0);
-                ui.label(egui::RichText::new(s).size(9.5).color(p.faint));
-            }
-        });
-    }
-
-    fn dev_board(&mut self, st: &mut Studio, ui: &mut egui::Ui, root: &Path) {
-        let p = self.palette;
-        let mut update = false;
-        let mut drc = false;
-        let mut export: Option<&str> = None;
-        ui.horizontal(|ui| {
-            ui.add_space(2.0);
-            crate::studios::chrome::menu(ui, "arquivo", p, |ui| {
-                if crate::kit::menu_item(ui, crate::icons::SAVE, "salvar .tpcb", p) {
-                    let mut pkg = Package::new(NativeKind::Pcb, &st.dev.pcb.name, serde_json::to_value(&st.dev.pcb).unwrap_or_default());
-                    if let Some(rel) = &st.dev.pcb_rel { pkg = pkg.with_source(rel); }
-                    match pkg.save(&root.join("Dev/placa.tpcb")) { Ok(()) => st.dev.status = Some("Salvo em Dev/placa.tpcb".into()), Err(e) => st.dev.status = Some(e) }
-                    ui.close();
-                }
-                if crate::kit::menu_item(ui, crate::icons::FOLDER_OPEN, "abrir .tpcb", p) {
-                    if let Some(f) = rfd::FileDialog::new().add_filter("Techne PCB", &["tpcb"]).pick_file() {
-                        match Package::load(&f).and_then(|p| serde_json::from_value::<Pcb>(p.content).map_err(|e| e.to_string())) {
-                            Ok(p) => { st.dev.pcb = p; st.dev.drc.clear(); st.dev.status = Some(format!("Aberto: {}", f.display())); }
-                            Err(e) => st.dev.status = Some(e),
-                        }
-                    }
-                    ui.close();
-                }
-                crate::kit::menu_sep(ui, p);
-                if crate::kit::menu_item(ui, crate::icons::UPLOAD, "abrir .kicad_pcb", p) {
-                    if let Some(f) = rfd::FileDialog::new().add_filter("KiCad PCB", &["kicad_pcb"]).pick_file() {
-                        match std::fs::read_to_string(&f).and_then(|t| from_kicad_pcb(&t, f.file_stem().map(|s| s.to_string_lossy()).unwrap_or_default().as_ref()).map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))) {
-                            Ok(p) => { st.dev.pcb = p; st.dev.drc.clear(); st.dev.status = Some(format!("KiCad importado: {}", f.display())); }
-                            Err(e) => st.dev.status = Some(format!("{e}")),
-                        }
-                    }
-                    ui.close();
-                }
-                if crate::kit::menu_item(ui, crate::icons::DOWNLOAD, "exportar .kicad_pcb", p) { export = Some("kicad"); ui.close(); }
-                crate::kit::menu_sep(ui, p);
-                if crate::kit::menu_item(ui, crate::icons::DOWNLOAD, "Gerber F.Cu", p) { export = Some("gbr-top"); ui.close(); }
-                if crate::kit::menu_item(ui, crate::icons::DOWNLOAD, "Gerber B.Cu", p) { export = Some("gbr-bot"); ui.close(); }
-                if crate::kit::menu_item(ui, crate::icons::DOWNLOAD, "SVG da placa", p) { export = Some("svg"); ui.close(); }
-            });
-            crate::studios::chrome::menu(ui, "placa", p, |ui| {
-                if crate::kit::menu_item(ui, crate::icons::REFRESH_CW, "atualizar do esquema", p) { update = true; ui.close(); }
-                if crate::kit::menu_item(ui, crate::icons::TRIANGLE_ALERT, "DRC (clearance e conexões)", p) { drc = true; ui.close(); }
-                if crate::kit::menu_check(ui, st.dev.show_ratsnest, "ratsnest", p) { st.dev.show_ratsnest = !st.dev.show_ratsnest; ui.close(); }
-                crate::kit::menu_sep(ui, p);
-                if crate::kit::menu_item(ui, crate::icons::TRASH_2, "limpar trilhas e vias", p) {
-                    st.dev.pcb.tracks.clear();
-                    st.dev.pcb.vias.clear();
-                    ui.close();
-                }
-            });
-            crate::studios::chrome::menu(ui, "ver", p, |ui| {
-                if crate::kit::menu_check(ui, st.dev.show_grid, "grade", p) { st.dev.show_grid = !st.dev.show_grid; ui.close(); }
-                if crate::kit::menu_check(ui, st.dev.show_refs, "referências", p) { st.dev.show_refs = !st.dev.show_refs; ui.close(); }
-                if crate::kit::menu_check(ui, st.dev.show_top, "camada F.Cu", p) { st.dev.show_top = !st.dev.show_top; ui.close(); }
-                if crate::kit::menu_check(ui, st.dev.show_bottom, "camada B.Cu", p) { st.dev.show_bottom = !st.dev.show_bottom; ui.close(); }
-                crate::kit::menu_sep(ui, p);
-                if crate::kit::menu_item(ui, crate::icons::MAXIMIZE, "zoom 100%", p) { st.dev.pcb_zoom = 1.0; ui.close(); }
-            });
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.add_space(4.0);
-                if crate::kit::primary(ui, "atualizar do esquema", p).clicked() { update = true; }
-                if crate::kit::button(ui, Some(crate::icons::TRIANGLE_ALERT), "DRC", p).clicked() { drc = true; }
-            });
-        });
-        crate::kit::hairline(ui, p);
-        if update { st.dev.update_pcb(); st.dev.save(root); }
-        if drc { st.dev.drc(); }
-        if let Some(k) = export { st.dev.export_board(root, k); }
-
-        let full = ui.available_rect_before_wrap();
-        let status_h = 20.0;
-        let body = egui::Rect::from_min_max(full.min, egui::pos2(full.max.x, (full.max.y - status_h).max(full.min.y + 120.0)));
-        let rail_w = 34.0;
-        let side_w = 232.0;
-        let rail = egui::Rect::from_min_max(body.min, egui::pos2(body.min.x + rail_w, body.max.y));
-        let side = egui::Rect::from_min_max(egui::pos2(body.max.x - side_w, body.min.y), body.max);
-        let col = egui::Rect::from_min_max(egui::pos2(rail.max.x + 4.0, body.min.y), egui::pos2(side.min.x - 6.0, body.max.y));
-        let tabs = egui::Rect::from_min_max(col.min, egui::pos2(col.max.x, col.min.y + 24.0));
-        let canvas = egui::Rect::from_min_max(egui::pos2(col.min.x, tabs.max.y + 2.0), col.max);
-        ui.painter().vline(rail.max.x + 2.0, body.y_range(), egui::Stroke::new(1.0_f32, p.border));
-        ui.painter().vline(side.min.x - 3.0, body.y_range(), egui::Stroke::new(1.0_f32, p.border));
-        let mut rail_click = None;
-        ui.scope_builder(egui::UiBuilder::new().max_rect(rail), |ui| {
-            rail_click = crate::studios::chrome::tool_rail(ui, &[
-                (crate::icons::MOUSE_POINTER_2, "selecionar"),
-                (crate::icons::SPLINE, "trilha"),
-                (crate::icons::CIRCLE_DOT, "via"),
-                (crate::icons::TRASH_2, "apagar"),
-            ], Some(match st.dev.pcb_tool { PcbTool::Select => 0, PcbTool::Route => 1, PcbTool::Via => 2, PcbTool::Delete => 3 }), p);
-        });
-        if let Some(i) = rail_click {
-            st.dev.pcb_tool = match i { 1 => PcbTool::Route, 2 => PcbTool::Via, 3 => PcbTool::Delete, _ => PcbTool::Select };
-        }
-        ui.scope_builder(egui::UiBuilder::new().max_rect(tabs.shrink2(egui::vec2(1.0, 2.0))), |ui| {
-            ui.horizontal(|ui| {
-                ui.add_space(2.0);
-                if crate::kit::chip(ui, Some(crate::icons::LAYERS), "F.Cu", st.dev.pcb_layer == Layer::Top, p).clicked() { st.dev.pcb_layer = Layer::Top; }
-                if crate::kit::chip(ui, Some(crate::icons::LAYERS), "B.Cu", st.dev.pcb_layer == Layer::Bottom, p).clicked() { st.dev.pcb_layer = Layer::Bottom; }
-                if crate::kit::chip(ui, Some(crate::icons::TYPE), "F.SilkS", st.dev.show_refs, p).clicked() { st.dev.show_refs = !st.dev.show_refs; }
-                if crate::kit::chip(ui, Some(crate::icons::SQUARE_DASHED), "Edge.Cuts", st.dev.show_grid, p).clicked() { st.dev.show_grid = !st.dev.show_grid; }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(egui::RichText::new(format!("{:.0} × {:.0} mm", st.dev.pcb.width, st.dev.pcb.height)).monospace().size(9.5).color(p.faint));
-                });
-            });
-        });
-        ui.painter().hline(tabs.x_range(), tabs.bottom(), egui::Stroke::new(1.0_f32, p.border));
-        ui.painter().rect_filled(canvas, 4.0, p.code_bg);
-        let s = pcb_scale(canvas, &st.dev.pcb, st.dev.pcb_zoom);
-        let o = pcb_origin(canvas, &st.dev.pcb, s);
-        let board = egui::Rect::from_min_size(o, egui::vec2(st.dev.pcb.width * s, st.dev.pcb.height * s));
-        ui.painter().rect_filled(board, 2.0, egui::Color32::from_rgb(0x0f, 0x3d, 0x2e));
-        ui.painter().rect_stroke(board, 2.0, egui::Stroke::new(1.2_f32, p.accent_strong), egui::StrokeKind::Inside);
-        if st.dev.show_grid {
-            let grid = egui::Color32::from_rgba_unmultiplied(0xd9, 0xd4, 0xc5, 26);
-            let mut gx = 0.0;
-            while gx <= st.dev.pcb.width + 0.01 {
-                let x = pcb_to_screen(gx, 0.0, canvas, &st.dev.pcb, st.dev.pcb_zoom).x;
-                ui.painter().vline(x, board.y_range(), egui::Stroke::new(0.5_f32, grid));
-                gx += 2.5;
-            }
-            let mut gy = 0.0;
-            while gy <= st.dev.pcb.height + 0.01 {
-                let y = pcb_to_screen(0.0, gy, canvas, &st.dev.pcb, st.dev.pcb_zoom).y;
-                ui.painter().hline(board.x_range(), y, egui::Stroke::new(0.5_f32, grid));
-                gy += 2.5;
-            }
-        }
-        if st.dev.show_top || st.dev.show_bottom {
-            for (x, y, pad, f) in st.dev.pcb.pad_worlds() {
-                let c = pcb_to_screen(x, y, canvas, &st.dev.pcb, st.dev.pcb_zoom);
-                let r = egui::Rect::from_center_size(c, egui::vec2(pad.w * s, pad.h * s));
-                ui.painter().rect_filled(r, 1.0, egui::Color32::from_rgb(0xd9, 0xd4, 0xc5));
-                ui.painter().rect_stroke(r, 1.0, egui::Stroke::new(0.6_f32, p.text), egui::StrokeKind::Inside);
-                let _ = f;
-            }
-        }
-        for t in &st.dev.pcb.tracks {
-            if (t.layer == Layer::Top && !st.dev.show_top) || (t.layer == Layer::Bottom && !st.dev.show_bottom) { continue; }
-            let a = pcb_to_screen(t.a.0, t.a.1, canvas, &st.dev.pcb, st.dev.pcb_zoom);
-            let b = pcb_to_screen(t.b.0, t.b.1, canvas, &st.dev.pcb, st.dev.pcb_zoom);
-            let col = if t.layer == Layer::Top { egui::Color32::from_rgb(0xc9, 0xa2, 0x27) } else { egui::Color32::from_rgb(0x60, 0x90, 0xd0) };
-            ui.painter().line_segment([a, b], egui::Stroke::new((t.width * s).max(1.0), col));
-        }
-        for v in &st.dev.pcb.vias {
-            let c = pcb_to_screen(v.x, v.y, canvas, &st.dev.pcb, st.dev.pcb_zoom);
-            ui.painter().circle_filled(c, (v.size * s / 2.0).max(2.0), p.text);
-            ui.painter().circle_filled(c, (v.drill * s / 2.0).max(1.0), p.code_bg);
-        }
-        if st.dev.show_ratsnest {
-            for (a, b, _) in st.dev.pcb.ratsnest() {
-                let a = pcb_to_screen(a.0, a.1, canvas, &st.dev.pcb, st.dev.pcb_zoom);
-                let b = pcb_to_screen(b.0, b.1, canvas, &st.dev.pcb, st.dev.pcb_zoom);
-                ui.painter().line_segment([a, b], egui::Stroke::new(0.7_f32, p.faint));
-            }
-        }
-        if st.dev.show_refs {
-            for f in &st.dev.pcb.footprints {
-                let c = pcb_to_screen(f.x, f.y, canvas, &st.dev.pcb, st.dev.pcb_zoom);
-                ui.painter().text(c + egui::vec2(0.0, -3.0), egui::Align2::CENTER_BOTTOM, &f.reference, egui::FontId::proportional(8.5), p.text);
-            }
-        }
-        let resp = ui.interact(canvas, egui::Id::new("dev-board"), egui::Sense::click_and_drag());
-        let mut cursor_mm = None;
-        if let Some(pos) = resp.interact_pointer_pos() {
-            let (mx, my) = pcb_to_mm(pos, canvas, &st.dev.pcb, st.dev.pcb_zoom);
-            cursor_mm = Some((snap(mx, 1.25), snap(my, 1.25)));
-            match st.dev.pcb_tool {
-                PcbTool::Select => {
-                    if resp.clicked() {
-                        let mut best = None;
-                        for (i, f) in st.dev.pcb.footprints.iter().enumerate() {
-                            let d = ((f.x - mx).powi(2) + (f.y - my).powi(2)).sqrt();
-                            if d < 10.0 && best.is_none_or(|(bd, _)| d < bd) { best = Some((d, i)); }
-                        }
-                        st.dev.sel_fp = best.map(|(_, i)| i);
-                    }
-                    if resp.drag_started() { if let Some(i) = st.dev.sel_fp { let f = &st.dev.pcb.footprints[i]; st.dev.drag_fp = Some((i, pos, f.x, f.y)); } }
-                    if resp.dragged() {
-                        if let Some((i, start, ox, oy)) = &st.dev.drag_fp {
-                            let d = pos - *start;
-                            if let Some(f) = st.dev.pcb.footprints.get_mut(*i) { f.x = snap(*ox + d.x / s, 1.25); f.y = snap(*oy + d.y / s, 1.25); }
-                        }
-                    }
-                    if resp.drag_stopped() { st.dev.drag_fp = None; }
-                }
-                PcbTool::Route => {
-                    if resp.clicked() {
-                        let (sx, sy) = (snap(mx, 1.25), snap(my, 1.25));
-                        let pad = st.dev.pcb.pad_worlds().into_iter().find(|(x, y, _, _)| ((x - mx).powi(2) + (y - my).powi(2)).sqrt() < 3.0);
-                        if let Some((x, y, p, _)) = pad { if !p.net.is_empty() { st.dev.route_net = p.net.clone(); } let _ = (x, y); }
-                        match st.dev.route_start {
-                            None => st.dev.route_start = Some((sx, sy)),
-                            Some(a) => {
-                                st.dev.pcb.tracks.push(Track { a, b: (sx, sy), width: 0.25, layer: st.dev.pcb_layer, net: st.dev.route_net.clone() });
-                                st.dev.route_start = Some((sx, sy));
-                            }
-                        }
-                    }
-                    if resp.secondary_clicked() { st.dev.route_start = None; st.dev.route_net.clear(); }
-                }
-                PcbTool::Via => {
-                    if resp.clicked() {
-                        let (x, y) = (snap(mx, 1.25), snap(my, 1.25));
-                        st.dev.pcb.vias.push(Via { x, y, size: 0.8, drill: 0.4, net: st.dev.route_net.clone() });
-                    }
-                }
-                PcbTool::Delete => {
-                    if resp.clicked() {
-                        let mut best = None;
-                        for (i, t) in st.dev.pcb.tracks.iter().enumerate() {
-                            let d = dist_seg((mx, my), t.a, t.b);
-                            if d < 2.0 && best.is_none_or(|(bd, _)| d < bd) { best = Some((d, i)); }
-                        }
-                        if let Some((_, i)) = best { st.dev.pcb.tracks.remove(i); }
-                    }
-                }
-            }
-        }
-        if let Some(a) = st.dev.route_start {
-            let pa = pcb_to_screen(a.0, a.1, canvas, &st.dev.pcb, st.dev.pcb_zoom);
-            if let Some(pos) = resp.hover_pos() { ui.painter().line_segment([pa, pos], egui::Stroke::new(1.0_f32, p.accent_strong)); }
-        }
-        let srect = egui::Rect::from_min_max(egui::pos2(full.min.x, full.max.y - status_h), full.max);
-        ui.scope_builder(egui::UiBuilder::new().max_rect(srect), |ui| {
-            let left = cursor_mm.map(|(x, y)| format!("x {x:7.2}  y {y:7.2} mm · snap 1,25 mm")).unwrap_or_else(|| "x —  y — mm · snap 1,25 mm".into());
-            let layer = if st.dev.pcb_layer == Layer::Top { "F.Cu" } else { "B.Cu" };
-            crate::studios::chrome::status_bar(ui, &left, &format!("{layer} · {}×{} mm · {}% · {} trilhas", st.dev.pcb.width, st.dev.pcb.height, (st.dev.pcb_zoom * 100.0).round(), st.dev.pcb.tracks.len()), p);
-        });
-        ui.scope_builder(egui::UiBuilder::new().max_rect(side.shrink2(egui::vec2(2.0, 6.0))), |ui| {
-            crate::studios::chrome::panel_head(ui, Some(crate::icons::COMPONENT), "aparência", p);
-            crate::kit::section(ui, "camadas", p);
-            for (name, color, on) in [
-                ("F.Cu", egui::Color32::from_rgb(0xc9, 0xa2, 0x27), st.dev.show_top),
-                ("B.Cu", egui::Color32::from_rgb(0x60, 0x90, 0xd0), st.dev.show_bottom),
-            ] {
-                ui.horizontal(|ui| {
-                    crate::studios::chrome::swatch(ui, color);
-                    ui.label(egui::RichText::new(name).size(11.0).color(p.text));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if crate::studios::chrome::eye(ui, on, p).clicked() {
-                            if name == "F.Cu" { st.dev.show_top = !st.dev.show_top; } else { st.dev.show_bottom = !st.dev.show_bottom; }
-                        }
-                    });
-                });
-            }
-            crate::kit::section(ui, "sobreposições", p);
-            for (label, on) in [("ratsnest", &mut st.dev.show_ratsnest), ("referências", &mut st.dev.show_refs), ("grade", &mut st.dev.show_grid)] {
-                ui.horizontal(|ui| {
-                    crate::kit::toggle(ui, on, p);
-                    ui.label(egui::RichText::new(label).size(10.5).color(p.muted));
-                });
-            }
-            ui.add(egui::Slider::new(&mut st.dev.pcb_zoom, 0.5..=3.0).text("zoom"));
-            ui.separator();
-            crate::studios::chrome::panel_head(ui, Some(crate::icons::TARGET), "seleção", p);
-            if let Some(i) = st.dev.sel_fp {
-                if let Some(f) = st.dev.pcb.footprints.get_mut(i) {
-                    ui.horizontal(|ui| { ui.label("ref"); ui.add(egui::TextEdit::singleline(&mut f.reference).desired_width(55.0)); ui.label("x"); ui.add(egui::DragValue::new(&mut f.x).speed(0.5)); ui.label("y"); ui.add(egui::DragValue::new(&mut f.y).speed(0.5)); });
-                }
-            }
-            ui.label(egui::RichText::new(format!("{} pegadas · {} pads · {} trilhas · {} vias", st.dev.pcb.footprints.len(), st.dev.pcb.pad_worlds().len(), st.dev.pcb.tracks.len(), st.dev.pcb.vias.len())).size(10.5).color(p.faint));
-            ui.separator();
-            crate::kit::section(ui, "DRC", p);
-            if st.dev.drc.is_empty() { ui.label(egui::RichText::new("rode o DRC para conferir clearances e conexões.").size(10.5).color(p.faint)); }
-            for e in &st.dev.drc {
-                ui.label(egui::RichText::new(&e.text).size(10.0).color(if e.error { p.error } else { p.muted }));
-            }
-            ui.separator();
-            ui.label(egui::RichText::new("Rota: clique no pad de origem, clique nos pontos e no pad de destino. Botão direito termina. Via fura a placa. KiCad/Gerber/SVG saem em Dev/placas.").size(10.0).color(p.faint));
-        });
-    }
-
-    fn dev_motor(&mut self, st: &mut Studio, ui: &mut egui::Ui) {
-        let p = self.palette;
-        if st.dev.motor.tx.is_none() {
-            let root = self.vault.as_ref().map(|v| v.root.clone());
-            let found = st.dev.motor.model.clone().or_else(|| root.and_then(|r| find_model(&r)));
-            if let Some(m) = found {
-                start_motor(&mut st.dev.motor, m);
-            }
-        }
-        let mut frame = None;
-        if let Some(rx) = &st.dev.motor.rx {
-            while let Ok(msg) = rx.try_recv() {
-                match msg {
-                    MotorMsg::Frame(w, h, px) => frame = Some((w, h, px)),
-                    MotorMsg::Status(s) => st.dev.motor.status = s,
-                }
-            }
-        }
-        if let Some((w, h, px)) = frame {
-            let img = egui::ColorImage::from_rgba_unmultiplied([w, h], &px);
-            st.dev.motor.tex = Some(ui.ctx().load_texture("motor-preview", img, egui::TextureOptions::LINEAR));
-        }
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("motor").font(crate::kit::medium(13.0)).color(p.text));
-            ui.label(egui::RichText::new("fluidos estáveis, volume e rasterizador — tudo em CPU").size(11.0).color(p.faint));
-        });
-        ui.add_space(6.0);
-        let mut cmd: Option<MotorCmd> = None;
-        let mut open_model = false;
-        let names: Vec<String> = st.dev.motor_scene_names();
-        ui.horizontal(|ui| {
-            if crate::kit::button(ui, Some(crate::icons::FOLDER_OPEN), "abrir .glb", p).clicked() {
-                open_model = true;
-            }
-            egui::ComboBox::from_id_salt("motor-scene").width(170.0)
-                .selected_text(names.get(st.dev.motor.scene).cloned().unwrap_or_default())
-                .show_ui(ui, |ui| {
-                    for (i, n) in names.iter().enumerate() {
-                        if ui.selectable_label(st.dev.motor.scene == i, n).clicked() {
-                            st.dev.motor.scene = i;
-                            cmd = Some(MotorCmd::Scene(i));
-                        }
-                    }
-                });
-            let label = if st.dev.motor.playing { "pausar" } else { "tocar" };
-            if crate::kit::button(ui, Some(crate::icons::PLAY), label, p).clicked() {
-                st.dev.motor.playing = !st.dev.motor.playing;
-                cmd = Some(MotorCmd::Play(st.dev.motor.playing));
-            }
-            if crate::kit::primary(ui, "exportar filme", p).clicked() {
-                if let Some(path) = rfd::FileDialog::new().set_file_name("andromeda-motor.mp4").add_filter("mp4", &["mp4"]).save_file() {
-                    cmd = Some(MotorCmd::Export(path));
-                }
-            }
-        });
-        if open_model {
-            if let Some(path) = rfd::FileDialog::new().add_filter("glTF", &["glb"]).pick_file() {
-                st.dev.motor.model = Some(path.clone());
-                start_motor(&mut st.dev.motor, path);
-            }
-        }
-        if let Some(c) = cmd {
-            if let Some(tx) = &st.dev.motor.tx { let _ = tx.send(c); }
-        }
-        if !st.dev.motor.status.is_empty() {
-            ui.label(egui::RichText::new(&st.dev.motor.status).size(11.0).color(p.faint));
-        }
-        ui.add_space(4.0);
-        crate::kit::hairline(ui, p);
-        ui.add_space(4.0);
-        let avail = ui.available_size();
-        let (rect, _) = ui.allocate_exact_size(avail, egui::Sense::hover());
-        ui.painter().rect_filled(rect, 0.0, egui::Color32::from_rgb(0x10, 0x11, 0x14));
-        if let Some(tex) = &st.dev.motor.tex {
-            let s = tex.size_vec2();
-            let scale = (rect.width() / s.x).min(rect.height() / s.y);
-            let size = egui::vec2(s.x * scale, s.y * scale);
-            let dst = egui::Rect::from_center_size(rect.center(), size);
-            ui.painter().image(tex.id(), dst, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), egui::Color32::WHITE);
-            ui.painter().rect_stroke(dst, 0.0, egui::Stroke::new(1.0_f32, p.border), egui::StrokeKind::Outside);
-        } else {
-            ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, "abra um .glb para a simulação", egui::FontId::proportional(13.0), p.faint);
-        }
-    }
-
-    /// The game tool: a sprite light that ends as a PNG, a normal map and a
-    /// shader the project can paste into its renderer.
-    fn dev_game(&mut self, st: &mut Studio, ui: &mut egui::Ui, root: &std::path::Path) {
-        let p = self.palette;
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            ui.label(crate::kit::icon(crate::icons::SUN, 15.0).color(p.muted));
-            ui.label(egui::RichText::new("jogo · luz de sprite").font(crate::kit::medium(13.0)).color(p.text));
-            ui.label(egui::RichText::new("rim light, normal map e shader para o jogo").size(11.0).color(p.faint));
-        });
-        ui.add_space(6.0);
-        let full = ui.available_rect_before_wrap();
-        let left_w = (full.width() * 0.42).clamp(340.0, 440.0);
-        let left = egui::Rect::from_min_max(full.min, egui::pos2(full.min.x + left_w, full.max.y));
-        let right = egui::Rect::from_min_max(egui::pos2(left.max.x + 10.0, full.min.y), full.max);
-        ui.painter().vline(left.max.x + 4.0, full.y_range(), egui::Stroke::new(1.0_f32, p.border));
-        ui.scope_builder(egui::UiBuilder::new().max_rect(left), |ui| {
-            ui.set_max_width(left_w - 4.0);
-            egui::ScrollArea::vertical().id_salt("game-light").auto_shrink([false, false]).show(ui, |ui| {
-                st.dev.light.ui(ui, p, root, crate::studios::light::Purpose::Game);
-            });
-        });
-        ui.scope_builder(egui::UiBuilder::new().max_rect(right), |ui| {
-            ui.set_max_width(right.width());
-            egui::ScrollArea::vertical().id_salt("game-shader").auto_shrink([false, false]).show(ui, |ui| {
-                crate::kit::section(ui, "o shader", p);
-                ui.horizontal_wrapped(|ui| {
-                    if crate::kit::button(ui, Some(crate::icons::COPY), "copiar GLSL", p).clicked() {
-                        ui.ctx().copy_text(techne_core::sprite_light::shader_glsl());
-                        st.dev.status = Some("shader copiado".into());
-                    }
-                    if crate::kit::button(ui, Some(crate::icons::SAVE), "salvar em Modelos", p).clicked() {
-                        let dir = root.join("Modelos");
-                        let _ = std::fs::create_dir_all(&dir);
-                        match std::fs::write(dir.join("rim-light.glsl"), techne_core::sprite_light::shader_glsl()) {
-                            Ok(()) => st.dev.status = Some("Modelos/rim-light.glsl".into()),
-                            Err(e) => st.dev.status = Some(e.to_string()),
-                        }
-                    }
-                });
-                let shader = techne_core::sprite_light::shader_glsl();
-                ui.add_space(4.0);
-                let mut view = shader.clone();
-                ui.add(egui::TextEdit::multiline(&mut view).code_editor().interactive(false).desired_width(f32::INFINITY).desired_rows(18));
-                crate::kit::section(ui, "como usar", p);
-                ui.label(egui::RichText::new("1. O PNG do sprite sai com alfa; o normal map gerado usa OpenGL (verde para cima).\n2. No shader, u_light é a direção da luz em xy; u_behind é max(0, -light.z).\n3. Um normal map DirectX precisa de u_flip_green = true (ou da opção no painel).\n4. O mesmo efeito aparece no cinema, no inspector da camada, como rim light.").size(10.5).color(p.muted));
-            });
-        });
-    }
-
-    fn dev_sim(&mut self, st: &mut Studio, ui: &mut egui::Ui) {
-        let p = self.palette;
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("malha DC").font(crate::kit::medium(13.0)).color(p.text));
-            ui.label(egui::RichText::new("nó 0 é o terra; resistores em ohm, fontes em volt").size(11.0).color(p.faint));
-        });
-        ui.add_space(6.0);
-        let mut remove = None;
-        egui::Grid::new("circuit-parts").num_columns(5).spacing([10.0, 6.0]).striped(true).show(ui, |ui| {
-            ui.label(egui::RichText::new("componente").size(11.0).color(p.faint));
-            ui.label(egui::RichText::new("nó A").size(11.0).color(p.faint));
-            ui.label(egui::RichText::new("nó B").size(11.0).color(p.faint));
-            ui.label(egui::RichText::new("valor").size(11.0).color(p.faint));
-            ui.label("");
-            ui.end_row();
-            for (i, part) in st.dev.circuit.parts.iter_mut().enumerate() {
-                let fonte = matches!(part, Part::Fonte { .. });
-                egui::ComboBox::from_id_salt(("tipo", i)).width(96.0).selected_text(if fonte { "fonte" } else { "resistor" }).show_ui(ui, |ui| {
-                    if ui.selectable_label(!fonte, "resistor").clicked() { if let Part::Fonte { a, b, .. } = *part { *part = Part::Resistor { a, b, ohms: 1000.0 }; } }
-                    if ui.selectable_label(fonte, "fonte").clicked() { if let Part::Resistor { a, b, .. } = *part { *part = Part::Fonte { a, b, volts: 5.0 }; } }
-                });
-                let (mut a, mut b, mut v) = match *part { Part::Resistor { a, b, ohms } => (a, b, ohms), Part::Fonte { a, b, volts } => (a, b, volts) };
-                if ui.add(egui::DragValue::new(&mut a).range(0..=st.dev.circuit.nodes.saturating_sub(1))).changed() { match part { Part::Resistor { a: x, .. } | Part::Fonte { a: x, .. } => *x = a } }
-                if ui.add(egui::DragValue::new(&mut b).range(0..=st.dev.circuit.nodes.saturating_sub(1))).changed() { match part { Part::Resistor { b: x, .. } | Part::Fonte { b: x, .. } => *x = b } }
-                if ui.add(egui::DragValue::new(&mut v).speed(if fonte { 0.1 } else { 10.0 }).suffix(if fonte { " V" } else { " Ω" })).changed() { match part { Part::Resistor { ohms, .. } => *ohms = v.max(0.001), Part::Fonte { volts, .. } => *volts = v } }
-                if ui.button("×").clicked() { remove = Some(i); }
-                ui.end_row();
-            }
-        });
-        if let Some(i) = remove { st.dev.circuit.parts.remove(i); st.dev.solution = None; }
-        ui.horizontal(|ui| {
-            if crate::kit::button(ui, Some(crate::icons::PLUS), "resistor", p).clicked() { let n = st.dev.circuit.nodes.max(2); st.dev.circuit.parts.push(Part::Resistor { a: 1, b: n - 1, ohms: 1000.0 }); }
-            if crate::kit::button(ui, Some(crate::icons::ZAP), "fonte", p).clicked() { st.dev.circuit.parts.push(Part::Fonte { a: 1, b: 0, volts: 5.0 }); }
-            let mut nodes = st.dev.circuit.nodes;
-            if ui.add(egui::DragValue::new(&mut nodes).range(2..=16).prefix("nós ")).changed() { st.dev.circuit.nodes = nodes; }
-            if crate::kit::primary(ui, "calcular", p).clicked() {
-                match solve(&st.dev.circuit) { Ok(s) => { st.dev.solution = Some(s); st.dev.circuit_error = None; } Err(e) => { st.dev.circuit_error = Some(e); st.dev.solution = None; } }
-            }
-        });
-        if let Some(e) = &st.dev.circuit_error { ui.label(egui::RichText::new(e).size(12.0).color(p.error)); }
-        if let Some(s) = &st.dev.solution {
-            ui.add_space(8.0);
-            crate::kit::section(ui, "tensões nos nós", p);
-            ui.horizontal_wrapped(|ui| { for (i, v) in s.volts.iter().enumerate() { ui.label(egui::RichText::new(format!("nó {i}: {v:.3} V")).monospace().size(12.0).color(p.text)); ui.add_space(12.0); } });
-            ui.add_space(4.0);
-            crate::kit::section(ui, "corrente e potência", p);
-            for (i, part) in st.dev.circuit.parts.iter().enumerate() {
-                if let (Some(a), Some(w)) = (s.amps.get(i), s.watts.get(i)) { let (na, nb) = part.nodes(); ui.label(egui::RichText::new(format!("#{}  {}→{}  {:.4} A  ·  {:.4} W", i + 1, na, nb, a, w)).monospace().size(11.5).color(p.muted)); }
-            }
-        }
-    }
-}
-
 fn dist_seg(p: (f32, f32), a: (f32, f32), b: (f32, f32)) -> f32 {
     let ab = (b.0 - a.0, b.1 - a.1);
     let ap = (p.0 - a.0, p.1 - a.1);
     let l = ab.0 * ab.0 + ab.1 * ab.1;
-    if l < 1e-9 { return ((p.0 - a.0).powi(2) + (p.1 - a.1).powi(2)).sqrt(); }
+    if l < 1e-9 {
+        return ((p.0 - a.0).powi(2) + (p.1 - a.1).powi(2)).sqrt();
+    }
     let t = ((ap.0 * ab.0 + ap.1 * ab.1) / l).clamp(0.0, 1.0);
     ((p.0 - (a.0 + ab.0 * t)).powi(2) + (p.1 - (a.1 + ab.1 * t)).powi(2)).sqrt()
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn o_editor_abre_e_salva_no_projeto() {
-        let d = tempfile::tempdir().unwrap();
-        std::fs::write(d.path().join("main.rs"), "fn main() {}\n").unwrap();
-        let mut dev = Dev::default();
-        dev.folder = Some(d.path().to_path_buf());
-        dev.list_files();
-        assert!(dev.files.contains(&"main.rs".to_string()));
-        dev.open_file("main.rs");
-        dev.text = "fn main() { println!(\"oi\"); }\n".into();
-        dev.dirty = true;
-        dev.save_file();
-        assert!(std::fs::read_to_string(d.path().join("main.rs")).unwrap().contains("oi"));
-        dev.new_file = "src/novo.rs".into();
-        dev.new_file();
-        assert!(d.path().join("src/novo.rs").is_file());
-    }
-
-    #[test]
-    fn o_projeto_roda_um_comando_e_mostra_a_saida() {
-        let d = tempfile::tempdir().unwrap();
-        let mut dev = Dev::default();
-        dev.folder = Some(d.path().to_path_buf());
-        dev.command = "printf techne".into();
-        dev.run();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while dev.running.is_some() && std::time::Instant::now() < deadline {
-            std::thread::sleep(std::time::Duration::from_millis(20));
-            let Some(rx) = &dev.running else { break };
-            loop {
-                match rx.try_recv() {
-                    Ok(s) => dev.output.push_str(&s),
-                    Err(mpsc::TryRecvError::Empty) => break,
-                    Err(mpsc::TryRecvError::Disconnected) => { dev.running = None; break; }
-                }
-            }
-        }
-        assert!(dev.output.contains("techne"), "{}", dev.output);
-        assert!(dev.output.contains("fim"), "{}", dev.output);
-    }
-
-    #[test]
-    fn a_placa_sai_do_esquema() {
-        let mut dev = Dev::default();
-        dev.update_pcb();
-        assert_eq!(dev.pcb.footprints.len(), dev.schematic.comps.len());
-        assert!(dev.pcb.pad_worlds().iter().any(|(_, _, p, _)| p.net == "GND"));
-    }
-}
-
-impl Dev {
-    pub fn motor_scene_names(&self) -> Vec<String> {
-        techne_core::engine::default_scenes().iter().map(|s| s.look.label.clone()).collect()
-    }
-}
-
 fn find_model(root: &Path) -> Option<PathBuf> {
     let candidates = [
+        root.join("Modelos/Andromeda_Kid.glb"),
         root.join("../arte/andromeda/modelos/Andromeda_Kid.glb"),
-        PathBuf::from("/Users/omena/Documents/Lady of Steel/arte/andromeda/modelos/Andromeda_Kid.glb"),
     ];
     candidates.into_iter().find(|p| p.exists())
 }
@@ -1465,19 +4516,39 @@ fn start_motor(motor: &mut Motor, model: PathBuf) {
                         let _ = msg_tx.send(MotorMsg::Status("exportando o filme…".into()));
                         let dir = std::env::temp_dir().join("techne-motor-film");
                         let _ = std::fs::remove_dir_all(&dir);
-                        let mut fresh = techne_core::engine::Engine::new(techne_core::engine::load_glb(&model));
-                        let done = techne_core::engine::film::render_film(&mut fresh, &dir, 1280, 720, 0, usize::MAX, |_, _| {});
+                        let mut fresh =
+                            techne_core::engine::Engine::new(techne_core::engine::load_glb(&model));
+                        let done = techne_core::engine::film::render_film(
+                            &mut fresh,
+                            &dir,
+                            1280,
+                            720,
+                            0,
+                            usize::MAX,
+                            |_, _| {},
+                        );
                         let status = match done {
                             Ok(_) => {
                                 let out = path.to_string_lossy().to_string();
                                 let st = std::process::Command::new("ffmpeg")
                                     .args(["-y", "-v", "error", "-framerate", "30", "-i"])
                                     .arg(dir.join("%05d.ppm"))
-                                    .args(["-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "19", "-movflags", "+faststart", &out])
+                                    .args([
+                                        "-c:v",
+                                        "libx264",
+                                        "-pix_fmt",
+                                        "yuv420p",
+                                        "-crf",
+                                        "19",
+                                        "-movflags",
+                                        "+faststart",
+                                        &out,
+                                    ])
                                     .status();
                                 match st {
                                     Ok(s) if s.success() => format!("filme em {out}"),
-                                    _ => "o ffmpeg falhou (instale com brew install ffmpeg)".to_string(),
+                                    _ => "o ffmpeg falhou (instale com brew install ffmpeg)"
+                                        .to_string(),
                                 }
                             }
                             Err(e) => format!("erro ao renderizar: {e}"),
@@ -1492,11 +4563,159 @@ fn start_motor(motor: &mut Motor, model: PathBuf) {
             if playing {
                 engine.update(dt);
             }
-            let f = engine.frame(w, h, &techne_core::engine::Compose { split: true, labels: true, exposure: 1.0 });
+            let f = engine.frame(
+                w,
+                h,
+                &techne_core::engine::Compose {
+                    split: true,
+                    labels: true,
+                    exposure: 1.0,
+                },
+            );
             if msg_tx.send(MotorMsg::Frame(w, h, f.rgba)).is_err() {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(30));
         }
     });
+}
+
+impl Dev {
+    pub fn motor_scene_names(&self) -> Vec<String> {
+        techne_core::engine::default_scenes()
+            .iter()
+            .map(|s| s.look.label.clone())
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_troca_de_modo_fica_na_sessao_do_estudio() {
+        let d = tempfile::tempdir().unwrap();
+        let mut dev = Dev::default();
+        assert_eq!(dev.mode, Mode::Jogo);
+        dev.mode = Mode::Codigo;
+        dev.save(d.path());
+        let mut back = Dev::default();
+        back.refresh(d.path());
+        assert_eq!(back.mode, Mode::Codigo);
+        assert_eq!(Mode::from_key("código"), Some(Mode::Codigo));
+        assert_eq!(Mode::from_key("placa"), Some(Mode::Placa));
+        assert_eq!(Mode::from_key("jogo"), Some(Mode::Jogo));
+        assert_eq!(Mode::from_index(2), Mode::Placa);
+    }
+
+    #[test]
+    fn a_arvore_de_cena_adiciona_e_remove() {
+        let d = tempfile::tempdir().unwrap();
+        let mut dev = Dev::default();
+        let root = dev
+            .scene
+            .nodes
+            .iter()
+            .find(|n| n.name == "mundo")
+            .unwrap()
+            .id;
+        let before = dev.scene.nodes.len();
+        let id = dev.scene.add(NodeKind::Sprite, Some(root));
+        assert_eq!(dev.scene.nodes.len(), before + 1);
+        assert_eq!(dev.scene.depth(id), 1);
+        dev.save_scene(d.path());
+        let text = std::fs::read_to_string(d.path().join("Dev/jogo.json")).unwrap();
+        let saved: GameScene = serde_json::from_str(&text).unwrap();
+        assert!(saved.nodes.iter().any(|n| n.id == id));
+        assert_eq!(dev.scene.remove(root), before + 1);
+        assert!(dev.scene.nodes.is_empty());
+    }
+
+    #[test]
+    fn o_buffer_do_editor_abre_edita_e_salva() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("main.rs"), "fn main() {}\n").unwrap();
+        let mut dev = Dev::default();
+        dev.folder = Some(d.path().to_path_buf());
+        dev.list_files();
+        assert!(dev.files.contains(&"main.rs".to_string()));
+        dev.open_file(d.path(), "main.rs");
+        assert_eq!(dev.active_buffer().unwrap().text, "fn main() {}\n");
+        dev.buffers[dev.active].text = "fn main() { println!(\"oi\"); }\n".into();
+        assert!(dev.buffers[dev.active].dirty());
+        assert!(dev.save_active(d.path()));
+        assert!(std::fs::read_to_string(d.path().join("main.rs"))
+            .unwrap()
+            .contains("oi"));
+        assert!(!dev.buffers[dev.active].dirty());
+        dev.new_file = "src/novo.rs".into();
+        dev.new_file(d.path());
+        assert!(d.path().join("src/novo.rs").is_file());
+        assert_eq!(dev.buffers[dev.active].rel, "src/novo.rs");
+    }
+
+    #[test]
+    fn o_drc_conta_e_a_camada_escolhe_a_trilha() {
+        let mut pcb = Pcb::new("teste", 50.0, 40.0);
+        pcb.tracks.push(Track {
+            a: (5.0, 5.0),
+            b: (15.0, 5.0),
+            width: 0.25,
+            layer: Layer::Top,
+            net: "n".into(),
+        });
+        assert_eq!(hit_track(&pcb, (10.0, 5.2)), Some(0));
+        assert_eq!(hit_track(&pcb, (10.0, 25.0)), None);
+        pcb.tracks.push(Track {
+            a: (5.0, 5.0),
+            b: (15.0, 5.0),
+            width: 0.25,
+            layer: Layer::Top,
+            net: "m".into(),
+        });
+        let drc = pcb.drc();
+        let (errors, warnings) = drc_summary(&drc);
+        assert!(errors >= 1, "duas trilhas em cima uma da outra: {drc:?}");
+        assert_eq!(errors + warnings, drc.len());
+        assert_eq!(drc_summary(&[]), (0, 0));
+    }
+
+    #[test]
+    fn o_projeto_roda_um_comando_e_mostra_a_saida() {
+        let d = tempfile::tempdir().unwrap();
+        let mut dev = Dev::default();
+        dev.folder = Some(d.path().to_path_buf());
+        dev.command = "printf techne".into();
+        dev.run();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while dev.running.is_some() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            let Some(rx) = &dev.running else { break };
+            loop {
+                match rx.try_recv() {
+                    Ok(s) => dev.output.push_str(&s),
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        dev.running = None;
+                        break;
+                    }
+                }
+            }
+        }
+        assert!(dev.output.contains("techne"), "{}", dev.output);
+        assert!(dev.output.contains("fim"), "{}", dev.output);
+    }
+
+    #[test]
+    fn a_placa_sai_do_esquema() {
+        let mut dev = Dev::default();
+        dev.update_pcb();
+        assert_eq!(dev.pcb.footprints.len(), dev.schematic.comps.len());
+        assert!(dev
+            .pcb
+            .pad_worlds()
+            .iter()
+            .any(|(_, _, p, _)| p.net == "GND"));
+    }
 }

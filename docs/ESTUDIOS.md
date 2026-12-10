@@ -10,7 +10,7 @@ techne (hub)
 ├── visual studio       pintura (Clip Studio) e modelagem 3D (Blender)
 ├── cinema studio       composição, keyframes, motion, luz, MP4
 ├── audio studio        arranjo, mixer, corte, gravação, beat
-├── dev studio          esquema, placa, código, simulação
+├── dev studio          jogo, código, placa
 └── obras               o pipeline que junta os cinco
 ```
 
@@ -300,25 +300,57 @@ de quatro cantos (homografia, não escalonamento) e grava o composto em
 `Modelos/Renda/<slug>-textura.png` para decal/alpha no 3D. O produto entra na
 obra como **renda 3D** pelo `.obj` salvo em `Modelos/Renda/`.
 
-## Dev: KiCad como referência
+## Dev: três modos, três referências
 
-`core/src/eda.rs`:
+O dev studio tem um seletor no cabeçalho com três modos explícitos. O estado
+do modo fica em `.obsidian/techne/dev.json` (`mode`) e sobrevive à sessão;
+`TECHNE_DEV_MODE=jogo|codigo|placa` abre direto no modo certo.
 
-- `Schematic` com componentes (R, C, L, D, LED, fonte, terra, CI), fios,
-  rótulos e **netlist** por união de pontos (pino em cima de fio conta).
-- `Pcb` com `Footprint`/`Pad` (posição local + rotação), `Track` (top/bottom,
-  largura, net) e `Via`. `update_from_schematic` preserva as posições das
-  pegadas e reatribui os nets.
-- `ratsnest` (Prim por net), `drc` (clearance trilha↔trilha e trilha↔pad,
-  fora da placa, conexões sem trilha).
-- **KiCad**: `to_kicad_pcb` gera `.kicad_pcb` (footprints, pads, segmentos,
-  vias, nets e Edge.Cuts) que o KiCad abre; **Gerber** RS-274X por camada e
-  SVG.
+### jogo × Godot
 
-A UI tem as abas **esquema**, **placa**, **projeto** e **simulação**. O
-esquema aceita componentes, fios e rótulos; a placa recebe as pegadas,
-roteia trilhas com snap, fura vias e roda DRC. É uma implementação original
-das ideias do KiCad, sem código do KiCad.
+`src/studios/dev/game.rs` é o projeto do jogo: nós com id, pai, transform,
+visibilidade e script. A cena (`Dev/jogo.json`) é a fonte da verdade, não um
+espelho da interface. A barra repete o Godot: `2d | 3d | script | assetlib`,
+play/pause/stop, árvore de cena à esquerda, viewport ao centro, inspetor à
+direita e painel inferior com `saída`, `depuração` e `animação`.
+
+- criar nó pelo menu `+` (nó 2d, sprite, rótulo, câmera, luz, colisão, área,
+  áudio, script), selecionar, renomear no inspetor, duplicar e apagar;
+- o inspetor edita nome, transform, visibilidade e script; `novo script` cria
+  `Dev/jogo/scripts/<nó>.gd` com o `extends` do tipo e abre no modo código;
+- o viewport 2d desenha a grade, o quadro da câmera, a luz, as colisões e as
+  áreas tracejadas; arrastar move o nó e grava a cena;
+- play roda o comando do projeto (`command`, padrão `cargo run`) e joga a
+  saída no painel; stop mata o processo; pause usa `SIGSTOP`/`SIGCONT` no unix;
+- `3d` é o motor próprio (`motor/`), `assetlib` é a luz de sprite com normal
+  map e shader, e `script` lista os scripts dos nós.
+
+### código × Zed
+
+`src/studios/dev/text.rs` guarda os buffers e o tokenizador. A árvore de
+arquivos abre e fecha pastas, as abas mostram o buffer ativo, os breadcrumbs
+mostram o caminho, o editor tem números de linha, gutter de modificação e
+highlight real para `rs`, `gd`, `json`, `toml` e `md` (comentário, string,
+palavra-chave, número e tipo em cores distintas).
+
+- `Cmd/Ctrl+Shift+P` abre a paleta de comandos com ações reais: salvar, abrir
+  arquivo, abrir pasta, rodar o jogo, parar, fechar aba, salvar a cena, novo
+  script e trocar de modo;
+- `Cmd/Ctrl+F` abre a busca no arquivo, com contagem e salto para a ocorrência;
+- `Cmd/Ctrl+S` salva; se o arquivo é um script do jogo, a cena é regravada e
+  recarregada (`Dev/jogo.json`), fechando o ciclo nó → script → cena;
+- o código do jogo entra pelo inspetor (`abrir script`) ou pela aba `script`.
+
+### placa × KiCad
+
+O motor de `core/src/eda.rs` continua o mesmo: esquema, netlist, pegadas,
+trilhas, vias, ratsnest, DRC e exportação KiCad/Gerber/SVG. A cara é a do
+KiCad: abas `esquema | placa | biblioteca`, rail de ferramentas, painel de
+camadas com cores (F.Cu, B.Cu, F.SilkS, Edge.Cuts), seleção de pad/trilha com
+propriedades e DRC com contagem e lista. A biblioteca mostra os símbolos
+desenhados pelo mesmo `draw_symbol` e as pegadas da placa; clicar num símbolo
+arma a colocação no esquema. A simulação DC fica em `simulação dc`, no canto
+da barra, sem virar uma quarta aba.
 
 ## Audio
 
