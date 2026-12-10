@@ -10,9 +10,25 @@ use super::modifiers::Modifier;
 use super::scene::{Main, ObjectKind, Transform};
 use motor::math::v3;
 use serde_json::{json, Value};
+use std::io::Write;
 use std::path::Path;
 
 pub const FORMAT: &str = "techne.tmodel";
+
+/// Writes the bytes beside the destination and renames them over it, so a
+/// crash mid-save leaves the previous file intact (and never a half `.tmodel`
+/// or `.obj`). Used by the model document and both exporters.
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let mut tmp = tempfile::Builder::new().prefix(".techne-").suffix(".tmp").tempfile_in(dir).map_err(|e| e.to_string())?;
+    tmp.write_all(bytes).map_err(|e| e.to_string())?;
+    tmp.flush().map_err(|e| e.to_string())?;
+    // `persist` replaces the destination in one rename; on failure the old
+    // file was never touched.
+    tmp.persist(path).map_err(|e| e.error.to_string())?;
+    Ok(())
+}
 
 pub fn save(main: &Main, path: &Path) -> Result<(), String> {
     let mats: Vec<Value> = main
@@ -75,7 +91,8 @@ pub fn save(main: &Main, path: &Path) -> Result<(), String> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
-    std::fs::write(path, serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())?).map_err(|e| e.to_string())
+    let text = serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())?;
+    write_atomic(path, text.as_bytes())
 }
 
 pub fn load(main: &mut Main, path: &Path) -> Result<(), String> {
@@ -223,7 +240,7 @@ pub fn export_obj(main: &Main, path: &Path) -> Result<(), String> {
         }
         base += bm.verts.len() as u32;
     }
-    std::fs::write(path, s).map_err(|e| e.to_string())
+    write_atomic(path, s.as_bytes())
 }
 
 pub fn export_stl(main: &Main, path: &Path, binary: bool) -> Result<(), String> {
@@ -262,7 +279,7 @@ pub fn export_stl(main: &Main, path: &Path, binary: bool) -> Result<(), String> 
             }
             out.extend_from_slice(&0u16.to_le_bytes());
         }
-        std::fs::write(path, out).map_err(|e| e.to_string())
+        write_atomic(path, &out)
     } else {
         let mut s = String::from("solid techne\n");
         for (n, t) in &tris {
@@ -273,7 +290,7 @@ pub fn export_stl(main: &Main, path: &Path, binary: bool) -> Result<(), String> 
             s.push_str("  endloop\nendfacet\n");
         }
         s.push_str("endsolid techne\n");
-        std::fs::write(path, s).map_err(|e| e.to_string())
+        write_atomic(path, s.as_bytes())
     }
 }
 
@@ -338,5 +355,64 @@ mod tests {
         let id = import_obj(&mut m, &p).unwrap();
         assert_eq!(m.object(id).unwrap().kind, ObjectKind::Mesh);
         assert_eq!(m.object_mesh(id).unwrap().faces.len(), 1);
+    }
+
+    fn temporarios(dir: &Path) -> Vec<String> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".techne-"))
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn o_save_atomico_troca_o_arquivo_e_nao_deixa_temporario() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("cena.tmodel");
+        std::fs::write(&p, "lixo antigo").unwrap();
+        let mut m = Main::new();
+        m.add_primitive(Primitive::Cube, 2.0);
+        save(&m, &p).unwrap();
+        let text = std::fs::read_to_string(&p).unwrap();
+        assert!(text.contains(FORMAT), "{text}");
+        assert!(temporarios(d.path()).is_empty(), "{:?}", temporarios(d.path()));
+    }
+
+    #[test]
+    fn o_obj_e_o_stl_sobrescritos_saem_de_uma_vez() {
+        let d = tempfile::tempdir().unwrap();
+        let mut m = Main::new();
+        m.add_primitive(Primitive::Cube, 2.0);
+        let obj = d.path().join("cena.obj");
+        let stl = d.path().join("cena.stl");
+        std::fs::write(&obj, "antigo").unwrap();
+        std::fs::write(&stl, "antigo").unwrap();
+        export_obj(&m, &obj).unwrap();
+        export_stl(&m, &stl, false).unwrap();
+        assert!(std::fs::read_to_string(&obj).unwrap().starts_with("# techne"));
+        assert!(std::fs::read_to_string(&stl).unwrap().starts_with("solid techne"));
+        assert!(temporarios(d.path()).is_empty(), "{:?}", temporarios(d.path()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn falha_no_save_atomico_preserva_o_arquivo_antigo() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("cena.tmodel");
+        std::fs::write(&p, "conteudo antigo").unwrap();
+        let mut perms = std::fs::metadata(d.path()).unwrap().permissions();
+        perms.set_mode(0o555);
+        std::fs::set_permissions(d.path(), perms).unwrap();
+        let m = Main::new();
+        let err = save(&m, &p);
+        // restore first so the tempdir can clean itself even on failure
+        let mut perms = std::fs::metadata(d.path()).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(d.path(), perms).unwrap();
+        assert!(err.is_err(), "gravar num diretório sem permissão deveria falhar");
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "conteudo antigo");
+        assert!(temporarios(d.path()).is_empty(), "{:?}", temporarios(d.path()));
     }
 }

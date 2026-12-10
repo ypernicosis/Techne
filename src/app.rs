@@ -1946,6 +1946,20 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         let ctx = &ctx;
+        // A dirty model holds the window shut: cancel the close request and
+        // let the studio's exit dialog ask (salvar / descartar / cancelar).
+        // `on_exit` alone cannot ask, so it would silently lose the work.
+        if ctx.input(|i| i.viewport().close_requested()) {
+            let holds = self.studio.as_ref().is_some_and(|st| st.model.dirty);
+            if holds {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                if let Some(st) = self.studio.as_mut() {
+                    if st.model.pending_leave.is_none() {
+                        st.model.pending_leave = Some(crate::studios::model::Leave::Close);
+                    }
+                }
+            }
+        }
         self.screenshot_if_requested(ctx);
         // A mode can leave a grab/resize cursor behind when it switches;
         // start every frame from the arrow and let the widgets ask for theirs.

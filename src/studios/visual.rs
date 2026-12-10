@@ -123,13 +123,64 @@ impl App {
     pub(crate) fn visual_ui(&mut self, st: &mut Studio, ui: &mut egui::Ui) -> bool {
         let p = self.palette;
         let act = header(self, st, ui, "visual studio", "pintura e modelagem");
-        if act.back {
-            st.kind = crate::studios::Kind::Home;
-            return true;
+        let root = self.vault.as_ref().map(|v| v.root.clone());
+
+        // ── a porta do modelo ────────────────────────────────────────────
+        // A dirty model does not leave silently: techne, notas, another
+        // studio, the vault picker and the window all wait for the dialog.
+        // The header may have changed `kind` on its own (digits 1..5); take
+        // the intent back before the frame draws another studio.
+        if st.kind != crate::studios::Kind::Visual && st.model.dirty {
+            let to = st.kind;
+            st.kind = crate::studios::Kind::Visual;
+            if st.model.pending_leave.is_none() {
+                st.model.pending_leave = Some(crate::studios::model::Leave::Studio(to));
+            }
         }
-        if act.notes {
-            return false;
+        if st.switch_vault && st.model.dirty && st.model.pending_leave.is_none() {
+            st.switch_vault = false;
+            st.model.pending_leave = Some(crate::studios::model::Leave::Vault);
         }
+        let mut leave = None;
+        if act.back && st.model.request_leave(crate::studios::model::Leave::Hub) {
+            leave = Some(crate::studios::model::Leave::Hub);
+        }
+        if act.notes && st.model.request_leave(crate::studios::model::Leave::Notes) {
+            leave = Some(crate::studios::model::Leave::Notes);
+        }
+        if let Some(choice) = self.model_exit_dialog(st, ui.ctx()) {
+            use crate::studios::model::LeaveChoice;
+            if choice == LeaveChoice::Save && st.model.rel.is_none() {
+                // Never saved: "salvar" asks for the file instead of dropping
+                // the work or inventing a path.
+                if let Some(root) = &root {
+                    if let Some(f) = rfd::FileDialog::new()
+                        .add_filter("techne model", &["tmodel"])
+                        .set_directory(root.join("Modelos"))
+                        .set_file_name(format!("{}.tmodel", st.model.name))
+                        .save_file()
+                    {
+                        match st.model.save(&f) {
+                            Ok(()) => {
+                                st.model.rel = f.strip_prefix(root).ok().map(|p| p.to_string_lossy().replace('\\', "/"));
+                                leave = st.model.take_leave();
+                                st.toast = Some(format!("modelo salvo: {}", f.display()));
+                            }
+                            Err(e) => st.toast = Some(e),
+                        }
+                    }
+                }
+            } else {
+                match st.model.resolve_leave(choice, root.as_deref()) {
+                    Ok(to) => leave = to,
+                    Err(e) => st.toast = Some(e),
+                }
+            }
+        }
+        if let Some(to) = leave {
+            return self.model_leave(st, to, ui);
+        }
+
         ui.add_space(6.0);
         // mode row: two modes, then the tools that feed both
         let mut open_tab = false;
@@ -221,6 +272,87 @@ impl App {
             Tab::Model => self.model_ui(st, ui),
         }
         true
+    }
+
+    // ── a porta do modelo ────────────────────────────────────────────────
+
+    /// Salvar / descartar / cancelar, drawn over the studio while a leave
+    /// waits. Esc cancels; the window has no close button.
+    fn model_exit_dialog(&mut self, st: &mut Studio, ctx: &egui::Context) -> Option<crate::studios::model::LeaveChoice> {
+        use crate::studios::model::{Leave, LeaveChoice};
+        let pending = st.model.pending_leave?;
+        let p = self.palette;
+        let mut choice = None;
+        egui::Window::new(RichText::new("trabalho não salvo").font(kit::bold(15.0)))
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                ui.set_width(400.0);
+                ui.label(RichText::new(format!("o modelo «{}» tem mudanças que ainda não estão no disco.", st.model.name)).size(12.0).color(p.text));
+                ui.add_space(4.0);
+                let where_to = match pending {
+                    Leave::Hub => "ir para o techne",
+                    Leave::Notes => "voltar às notas",
+                    Leave::Vault => "trocar de cofre",
+                    Leave::Studio(_) => "trocar de estúdio",
+                    Leave::Close => "fechar o techne",
+                };
+                ui.label(RichText::new(format!("{where_to} fecha o modelo sem salvar, a não ser que você salve agora.")).size(11.0).color(p.faint));
+                if st.model.rel.is_none() {
+                    ui.add_space(2.0);
+                    ui.label(RichText::new("este modelo nunca foi salvo: «salvar e sair» pede o arquivo.").size(10.0).color(p.faint));
+                }
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if kit::primary(ui, "salvar e sair", p).clicked() {
+                        choice = Some(LeaveChoice::Save);
+                    }
+                    if kit::button(ui, Some(icons::TRASH_2), "descartar", p).clicked() {
+                        choice = Some(LeaveChoice::Discard);
+                    }
+                    if kit::quiet(ui, None, "cancelar", p).clicked() {
+                        choice = Some(LeaveChoice::Cancel);
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(RichText::new("Esc mantém").size(9.5).color(p.faint));
+                    });
+                });
+            });
+        if choice.is_none() && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            choice = Some(LeaveChoice::Cancel);
+        }
+        choice
+    }
+
+    /// Carries out a confirmed leave. `false` closes the studio (the notes
+    /// door), exactly as the header's actions did before the guard.
+    fn model_leave(&mut self, st: &mut Studio, to: crate::studios::model::Leave, ui: &egui::Ui) -> bool {
+        use crate::studios::model::Leave;
+        match to {
+            Leave::Hub => {
+                st.kind = crate::studios::Kind::Home;
+                true
+            }
+            Leave::Notes => false,
+            Leave::Studio(kind) => {
+                if let Some(root) = self.vault.as_ref().map(|v| v.root.clone()) {
+                    st.kind = kind;
+                    st.work = None;
+                    st.recent.touch_studio(kind);
+                    st.refresh(&root);
+                }
+                true
+            }
+            Leave::Vault => {
+                st.switch_vault = true;
+                true
+            }
+            Leave::Close => {
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                true
+            }
+        }
     }
 
     // ── painting ─────────────────────────────────────────────────────────
