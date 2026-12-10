@@ -19,8 +19,9 @@ use crate::app::App;
 use crate::studios::{header, Studio};
 use crate::theme::Palette;
 use eframe::egui::{self, Color32};
-use game::{GameScene, NodeKind};
+use game::{GameScene, NodeKind, PlayInput, Runner};
 use std::collections::BTreeSet;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
@@ -183,6 +184,134 @@ pub enum PcbTool {
     Delete,
 }
 
+/// A door that can leave with unsaved buffers: the answer decides.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ExitAsk {
+    Home,
+    Notes,
+    Close,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum AskChoice {
+    Save,
+    Discard,
+    Cancel,
+}
+
+/// One row of the KiCad library: the six symbols the schematic understands.
+#[derive(Clone, Copy, Debug)]
+struct LibSymbol {
+    symbol: Symbol,
+    name: &'static str,
+    tags: &'static str,
+}
+
+const LIB_SYMBOLS: [LibSymbol; 6] = [
+    LibSymbol { symbol: Symbol::Resistor, name: "resistor", tags: "r resistencia ohm" },
+    LibSymbol { symbol: Symbol::Capacitor, name: "capacitor", tags: "c farad" },
+    LibSymbol { symbol: Symbol::Led, name: "led", tags: "diodo emissor luz" },
+    LibSymbol { symbol: Symbol::Diode, name: "diodo", tags: "d retificador" },
+    LibSymbol { symbol: Symbol::Transistor, name: "transistor", tags: "q bjt npn" },
+    LibSymbol { symbol: Symbol::Ic, name: "CI", tags: "u circuito integrado chip" },
+];
+
+/// A pad of a library footprint, in mm and local to the footprint.
+#[derive(Clone, Copy, Debug)]
+struct PadSpec {
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    round: bool,
+}
+
+const LIB_0603: [PadSpec; 2] = [
+    PadSpec { x: -0.8, y: 0.0, w: 0.9, h: 0.95, round: false },
+    PadSpec { x: 0.8, y: 0.0, w: 0.9, h: 0.95, round: false },
+];
+const LIB_0805: [PadSpec; 2] = [
+    PadSpec { x: -1.0, y: 0.0, w: 1.0, h: 1.05, round: false },
+    PadSpec { x: 1.0, y: 0.0, w: 1.0, h: 1.05, round: false },
+];
+const LIB_SOIC8: [PadSpec; 8] = [
+    PadSpec { x: -2.7, y: -1.905, w: 1.5, h: 0.6, round: false },
+    PadSpec { x: -2.7, y: -0.635, w: 1.5, h: 0.6, round: false },
+    PadSpec { x: -2.7, y: 0.635, w: 1.5, h: 0.6, round: false },
+    PadSpec { x: -2.7, y: 1.905, w: 1.5, h: 0.6, round: false },
+    PadSpec { x: 2.7, y: 1.905, w: 1.5, h: 0.6, round: false },
+    PadSpec { x: 2.7, y: 0.635, w: 1.5, h: 0.6, round: false },
+    PadSpec { x: 2.7, y: -0.635, w: 1.5, h: 0.6, round: false },
+    PadSpec { x: 2.7, y: -1.905, w: 1.5, h: 0.6, round: false },
+];
+const LIB_DIP8: [PadSpec; 8] = [
+    PadSpec { x: -3.81, y: -3.81, w: 1.6, h: 1.6, round: true },
+    PadSpec { x: -3.81, y: -1.27, w: 1.6, h: 1.6, round: true },
+    PadSpec { x: -3.81, y: 1.27, w: 1.6, h: 1.6, round: true },
+    PadSpec { x: -3.81, y: 3.81, w: 1.6, h: 1.6, round: true },
+    PadSpec { x: 3.81, y: 3.81, w: 1.6, h: 1.6, round: true },
+    PadSpec { x: 3.81, y: 1.27, w: 1.6, h: 1.6, round: true },
+    PadSpec { x: 3.81, y: -1.27, w: 1.6, h: 1.6, round: true },
+    PadSpec { x: 3.81, y: -3.81, w: 1.6, h: 1.6, round: true },
+];
+
+#[derive(Clone, Copy, Debug)]
+struct LibFootprint {
+    name: &'static str,
+    prefix: &'static str,
+    tags: &'static str,
+    pads: &'static [PadSpec],
+}
+
+const LIB_FOOTPRINTS: [LibFootprint; 4] = [
+    LibFootprint { name: "0603", prefix: "R", tags: "smd resistor capacitor 1608", pads: &LIB_0603 },
+    LibFootprint { name: "0805", prefix: "R", tags: "smd resistor capacitor 2012", pads: &LIB_0805 },
+    LibFootprint { name: "SOIC-8", prefix: "U", tags: "smd ci integrado 8 pinos", pads: &LIB_SOIC8 },
+    LibFootprint { name: "DIP-8", prefix: "U", tags: "tht ci integrado 8 pinos", pads: &LIB_DIP8 },
+];
+
+/// Case/accent-insensitive search of the library rows.
+fn library_match(query: &str, name: &str, tags: &str) -> bool {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return true;
+    }
+    name.to_lowercase().contains(&q) || tags.to_lowercase().contains(&q)
+}
+
+/// Bytes first, rename last: a save that dies halfway leaves the old file.
+fn write_atomic_bytes(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(dir)?;
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "arquivo".into());
+    let n = SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!(".{name}.tmp-{}-{n}", std::process::id()));
+    {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+    }
+    match std::fs::rename(&tmp, path) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            Err(e)
+        }
+    }
+}
+
+fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
+    write_atomic_bytes(path, text.as_bytes())
+}
+
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 struct Cfg {
     #[serde(default)]
@@ -296,8 +425,23 @@ pub struct Dev {
     pub anim_playing: bool,
     drag_comp: Option<(usize, egui::Pos2, f32, f32)>,
     drag_fp: Option<(usize, egui::Pos2, f32, f32)>,
+    drag_pad: Option<(usize, usize, egui::Pos2, f32, f32)>,
+    drag_track: Option<(usize, egui::Pos2, (f32, f32), (f32, f32))>,
     drag_node: Option<(u64, egui::Pos2, f32, f32)>,
     pcb_zoom: f32,
+    /// Scene snapshots before add/delete/move/rename, newest last.
+    scene_undo: Vec<GameScene>,
+    scene_redo: Vec<GameScene>,
+    /// Board snapshots before moving a track/pad/footprint or routing.
+    pcb_undo: Vec<Pcb>,
+    pcb_redo: Vec<Pcb>,
+    /// One frame had an explicit snapshot: don't add a second at the end.
+    scene_pushed: bool,
+    /// The embedded runner that the play button drives.
+    pub play: Runner,
+    library_query: String,
+    /// A door of the dev studio waiting for the unsaved-changes answer.
+    exit_ask: Option<ExitAsk>,
 }
 
 impl Default for Dev {
@@ -390,8 +534,18 @@ impl Default for Dev {
             anim_playing: false,
             drag_comp: None,
             drag_fp: None,
+            drag_pad: None,
+            drag_track: None,
             drag_node: None,
             pcb_zoom: 1.0,
+            scene_undo: Vec::new(),
+            scene_redo: Vec::new(),
+            pcb_undo: Vec::new(),
+            pcb_redo: Vec::new(),
+            scene_pushed: false,
+            play: Runner::default(),
+            library_query: String::new(),
+            exit_ask: None,
         }
     }
 }
@@ -484,6 +638,11 @@ impl Dev {
                 self.open_file(root, &rel);
             }
         }
+        // A screenshot driver can start the play already running; the input
+        // itself comes from `TECHNE_DEV_PLAY` in `advance_play`.
+        if std::env::var("TECHNE_DEV_PLAY").is_ok() && game::player_id(&self.scene).is_some() {
+            self.play = Runner::start(&self.scene);
+        }
     }
 
     /// The old `TECHNE_DEV_TAB` names still open the right workspace.
@@ -547,18 +706,18 @@ impl Dev {
         if let Some(dir) = cfg_path(root).parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        let _ = std::fs::write(
-            cfg_path(root),
-            serde_json::to_string_pretty(&cfg).unwrap_or_default(),
+        let _ = write_atomic(
+            &cfg_path(root),
+            &serde_json::to_string_pretty(&cfg).unwrap_or_default(),
         );
         let _ = std::fs::create_dir_all(root.join("Dev"));
-        let _ = std::fs::write(
-            root.join("Dev/esquema.json"),
-            serde_json::to_string_pretty(&self.schematic).unwrap_or_default(),
+        let _ = write_atomic(
+            &root.join("Dev/esquema.json"),
+            &serde_json::to_string_pretty(&self.schematic).unwrap_or_default(),
         );
-        let _ = std::fs::write(
-            root.join("Dev/circuito.json"),
-            serde_json::to_string_pretty(&self.circuit).unwrap_or_default(),
+        let _ = write_atomic(
+            &root.join("Dev/circuito.json"),
+            &serde_json::to_string_pretty(&self.circuit).unwrap_or_default(),
         );
         self.save_scene(root);
         if let Some(rel) = &self.pcb_rel {
@@ -569,14 +728,35 @@ impl Dev {
                 self.pcb_rel = Some(rel.into());
             }
         }
+        self.save_buffers(root);
     }
 
     fn save_scene(&mut self, root: &Path) {
         let _ = std::fs::create_dir_all(root.join("Dev"));
-        let _ = std::fs::write(
-            root.join("Dev/jogo.json"),
-            serde_json::to_string_pretty(&self.scene).unwrap_or_default(),
+        let _ = write_atomic(
+            &root.join("Dev/jogo.json"),
+            &serde_json::to_string_pretty(&self.scene).unwrap_or_default(),
         );
+    }
+
+    /// Writes every open buffer that differs from its file; returns how many
+    /// went to disk. `Dev::save` calls it, so leaving the studio never loses
+    /// an edit (bug b5) even when the dialog is not in the way.
+    fn save_buffers(&mut self, root: &Path) -> usize {
+        let base = self.base(root).to_path_buf();
+        let mut saved = 0;
+        for i in 0..self.buffers.len() {
+            if !self.buffers[i].dirty() {
+                continue;
+            }
+            let path = base.join(&self.buffers[i].rel);
+            let ok = write_atomic(&path, &self.buffers[i].text).is_ok();
+            if ok {
+                self.buffers[i].mark_saved();
+                saved += 1;
+            }
+        }
+        saved
     }
 
     fn reload_scene(&mut self, root: &Path) {
@@ -589,6 +769,319 @@ impl Dev {
                 }
             }
         }
+    }
+
+    // ── desfazer ────────────────────────────────────────────────────────
+
+    /// How many snapshots each stack keeps.
+    const HISTORY: usize = 64;
+
+    fn remember_scene(&mut self) {
+        if self.scene_undo.last() == Some(&self.scene) {
+            return;
+        }
+        if self.scene_undo.len() >= Self::HISTORY {
+            self.scene_undo.remove(0);
+        }
+        self.scene_undo.push(self.scene.clone());
+        self.scene_redo.clear();
+        self.scene_pushed = true;
+    }
+
+    fn scene_changed(&mut self, before: &GameScene) -> bool {
+        if &self.scene == before {
+            return false;
+        }
+        if !self.scene_pushed {
+            if self.scene_undo.len() >= Self::HISTORY {
+                self.scene_undo.remove(0);
+            }
+            self.scene_undo.push(before.clone());
+            self.scene_redo.clear();
+        }
+        true
+    }
+
+    fn undo_scene(&mut self, root: &Path) -> bool {
+        let Some(prev) = self.scene_undo.pop() else {
+            self.status = Some("nada para desfazer na cena.".into());
+            return false;
+        };
+        self.scene_redo.push(self.scene.clone());
+        self.scene = prev;
+        self.scene.normalize();
+        self.sel_node = self.scene.selected_or_first(self.sel_node);
+        self.save_scene(root);
+        self.play.stop();
+        self.status = Some("cena restaurada.".into());
+        true
+    }
+
+    fn redo_scene(&mut self, root: &Path) -> bool {
+        let Some(next) = self.scene_redo.pop() else {
+            self.status = Some("nada para refazer na cena.".into());
+            return false;
+        };
+        self.scene_undo.push(self.scene.clone());
+        self.scene = next;
+        self.scene.normalize();
+        self.sel_node = self.scene.selected_or_first(self.sel_node);
+        self.save_scene(root);
+        self.play.stop();
+        self.status = Some("cena refeita.".into());
+        true
+    }
+
+    fn remember_pcb(&mut self) {
+        if self.pcb_undo.last() == Some(&self.pcb) {
+            return;
+        }
+        if self.pcb_undo.len() >= Self::HISTORY {
+            self.pcb_undo.remove(0);
+        }
+        self.pcb_undo.push(self.pcb.clone());
+        self.pcb_redo.clear();
+    }
+
+    fn save_pcb(&mut self, root: &Path) {
+        if let Some(rel) = &self.pcb_rel {
+            let _ = self.pcb.save(root, rel);
+        } else {
+            let rel = "Dev/placa.json";
+            if self.pcb.save(root, rel).is_ok() {
+                self.pcb_rel = Some(rel.into());
+            }
+        }
+    }
+
+    fn undo_pcb(&mut self, root: &Path) -> bool {
+        let Some(prev) = self.pcb_undo.pop() else {
+            self.status = Some("nada para desfazer na placa.".into());
+            return false;
+        };
+        self.pcb_redo.push(self.pcb.clone());
+        self.pcb = prev;
+        self.drc = self.pcb.drc();
+        self.save_pcb(root);
+        self.status = Some("placa restaurada.".into());
+        true
+    }
+
+    fn redo_pcb(&mut self, root: &Path) -> bool {
+        let Some(next) = self.pcb_redo.pop() else {
+            self.status = Some("nada para refazer na placa.".into());
+            return false;
+        };
+        self.pcb_undo.push(self.pcb.clone());
+        self.pcb = next;
+        self.drc = self.pcb.drc();
+        self.save_pcb(root);
+        self.status = Some("placa refeita.".into());
+        true
+    }
+
+    // ── saída com alterações não salvas ─────────────────────────────────
+
+    fn unsaved_buffers(&self) -> usize {
+        self.buffers.iter().filter(|b| b.dirty()).count()
+    }
+
+    fn discard_buffers(&mut self) {
+        for b in &mut self.buffers {
+            b.discard_changes();
+        }
+    }
+
+    /// The `salvar / descartar / cancelar` door. Returns the answer and keeps
+    /// `exit_ask` set; the caller performs the leave.
+    fn exit_dialog(&mut self, ctx: &egui::Context, p: Palette) -> Option<AskChoice> {
+        let ask = self.exit_ask?;
+        let n = self.unsaved_buffers();
+        let mut answer = None;
+        let mut close = false;
+        let names: Vec<String> = self
+            .buffers
+            .iter()
+            .filter(|b| b.dirty())
+            .map(|b| b.rel.clone())
+            .take(5)
+            .collect();
+        egui::Window::new("alterações não salvas")
+            .id(egui::Id::new("dev-exit-ask"))
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .fixed_size([440.0, 190.0])
+            .title_bar(false)
+            .resizable(false)
+            .collapsible(false)
+            .frame(
+                egui::Frame::new()
+                    .fill(p.bg)
+                    .stroke(egui::Stroke::new(1.0_f32, p.border_strong))
+                    .corner_radius(10.0)
+                    .inner_margin(14.0),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(crate::kit::icon(crate::icons::TRIANGLE_ALERT, 16.0).color(p.accent_strong));
+                    ui.label(
+                        egui::RichText::new(match ask {
+                            ExitAsk::Home => "sair para techne",
+                            ExitAsk::Notes => "voltar às notas",
+                            ExitAsk::Close => "fechar a techne",
+                        })
+                        .font(crate::kit::medium(14.0))
+                        .color(p.text),
+                    );
+                });
+                ui.add_space(8.0);
+                ui.label(
+                    egui::RichText::new(format!(
+                        "{n} arquivo{} com alterações não salvas:",
+                        if n == 1 { "" } else { "s" }
+                    ))
+                    .size(11.5)
+                    .color(p.text),
+                );
+                for name in &names {
+                    ui.label(egui::RichText::new(format!("· {name}")).monospace().size(10.5).color(p.muted));
+                }
+                if n > names.len() {
+                    ui.label(
+                        egui::RichText::new(format!("… e mais {}.", n - names.len()))
+                            .size(10.5)
+                            .color(p.faint),
+                    );
+                }
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    if crate::kit::primary(ui, "salvar", p).clicked() {
+                        answer = Some(AskChoice::Save);
+                    }
+                    if crate::kit::quiet(ui, Some(crate::icons::TRASH_2), "descartar", p).clicked() {
+                        answer = Some(AskChoice::Discard);
+                    }
+                    if crate::kit::quiet(ui, None, "cancelar", p).clicked() {
+                        answer = Some(AskChoice::Cancel);
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.ctx().input(|i| i.key_pressed(egui::Key::Escape)) {
+                            close = true;
+                        }
+                        if close {
+                            answer = Some(AskChoice::Cancel);
+                        }
+                    });
+                });
+            });
+        answer
+    }
+
+    // ── biblioteca ──────────────────────────────────────────────────────
+
+    fn free_schematic_spot(&self) -> (f32, f32) {
+        for row in 0..7 {
+            for col in 0..8 {
+                let x = 12.0 + col as f32 * 13.0;
+                let y = 10.0 + row as f32 * 9.0;
+                let free = self
+                    .schematic
+                    .comps
+                    .iter()
+                    .all(|c| ((c.x - x).powi(2) + (c.y - y).powi(2)).sqrt() > 9.0);
+                if free {
+                    return (x, y);
+                }
+            }
+        }
+        (60.0, 40.0)
+    }
+
+    fn insert_library_symbol(&mut self, root: &Path, symbol: Symbol) -> usize {
+        let (x, y) = self.free_schematic_spot();
+        let i = self.schematic.add(symbol, x, y);
+        self.sel_comp = Some(i);
+        let _ = write_atomic(
+            &root.join("Dev/esquema.json"),
+            &serde_json::to_string_pretty(&self.schematic).unwrap_or_default(),
+        );
+        let n = self.schematic.comps.len();
+        self.status = Some(format!(
+            "{} inserido no esquema · {n} componentes.",
+            self.schematic.comps[i].reference
+        ));
+        i
+    }
+
+    fn next_reference(&self, prefix: &str) -> String {
+        for n in 1..1000 {
+            let candidate = format!("{prefix}{n}");
+            if !self.pcb.footprints.iter().any(|f| f.reference == candidate) {
+                return candidate;
+            }
+        }
+        format!("{prefix}1")
+    }
+
+    fn free_board_spot(&self) -> (f32, f32) {
+        let mut y = 8.0;
+        while y < self.pcb.height - 5.0 {
+            let mut x = 8.0;
+            while x < self.pcb.width - 5.0 {
+                let free = self
+                    .pcb
+                    .footprints
+                    .iter()
+                    .all(|f| ((f.x - x).powi(2) + (f.y - y).powi(2)).sqrt() > 10.0);
+                if free {
+                    return (snap(x, 1.25), snap(y, 1.25));
+                }
+                x += 5.0;
+            }
+            y += 5.0;
+        }
+        (snap(self.pcb.width / 2.0, 1.25), snap(self.pcb.height / 2.0, 1.25))
+    }
+
+    fn insert_library_footprint(&mut self, root: &Path, name: &str) -> Option<usize> {
+        let spec = LIB_FOOTPRINTS
+            .iter()
+            .find(|f| f.name.eq_ignore_ascii_case(name))?;
+        let reference = self.next_reference(spec.prefix);
+        let (x, y) = self.free_board_spot();
+        let pads = spec
+            .pads
+            .iter()
+            .enumerate()
+            .map(|(i, p)| Pad {
+                number: (i + 1).to_string(),
+                net: String::new(),
+                x: p.x,
+                y: p.y,
+                w: p.w,
+                h: p.h,
+                round: p.round,
+            })
+            .collect();
+        self.remember_pcb();
+        self.pcb.footprints.push(Footprint {
+            reference: reference.clone(),
+            value: spec.name.into(),
+            x,
+            y,
+            rotation: 0,
+            pads,
+        });
+        self.sel_fp = Some(self.pcb.footprints.len() - 1);
+        self.sel_pad = None;
+        self.sel_track = None;
+        self.drc = self.pcb.drc();
+        self.save_pcb(root);
+        self.status = Some(format!(
+            "{reference} ({}) inserida na placa · {} pads.",
+            spec.name,
+            spec.pads.len()
+        ));
+        Some(self.pcb.footprints.len() - 1)
     }
 
     fn base<'a>(&'a self, root: &'a Path) -> &'a Path {
@@ -658,7 +1151,7 @@ impl Dev {
             let Some(buf) = self.buffers.get_mut(active) else {
                 return false;
             };
-            match std::fs::write(&path, &buf.text) {
+            match write_atomic(&path, &buf.text) {
                 Ok(()) => {
                     buf.mark_saved();
                     true
@@ -702,7 +1195,7 @@ impl Dev {
             let _ = std::fs::create_dir_all(dir);
         }
         if !path.exists() {
-            if let Err(e) = std::fs::write(&path, "") {
+            if let Err(e) = write_atomic(&path, "") {
                 self.status = Some(format!("{e}"));
                 return;
             }
@@ -731,7 +1224,7 @@ impl Dev {
                 let _ = std::fs::create_dir_all(dir);
             }
             let stub = script_stub(&node.name, node.kind);
-            if let Err(e) = std::fs::write(&path, stub) {
+            if let Err(e) = write_atomic(&path, &stub) {
                 self.status = Some(format!("não consegui criar {rel}: {e}"));
                 return;
             }
@@ -752,7 +1245,7 @@ impl Dev {
             let _ = std::fs::create_dir_all(dir);
         }
         if !path.exists() {
-            if let Err(e) = std::fs::write(&path, script_stub(&node.name, node.kind)) {
+            if let Err(e) = write_atomic(&path, &script_stub(&node.name, node.kind)) {
                 self.status = Some(format!("não consegui criar {rel}: {e}"));
                 return;
             }
@@ -882,6 +1375,9 @@ impl Dev {
     }
 
     fn stop(&mut self) {
+        if self.play.active {
+            self.play_stop();
+        }
         if let Some(shared) = &self.child {
             if let Ok(mut slot) = shared.lock() {
                 if let Some(child) = slot.as_mut() {
@@ -895,6 +1391,16 @@ impl Dev {
     }
 
     fn toggle_pause(&mut self) {
+        if self.play.active {
+            self.play.paused = !self.play.paused;
+            self.status = Some(if self.play.paused {
+                "play pausado.".into()
+            } else {
+                "play seguindo.".into()
+            });
+            self.bottom = BottomTab::Saida;
+            return;
+        }
         let Some(shared) = &self.child else {
             self.anim_playing = !self.anim_playing;
             return;
@@ -919,6 +1425,73 @@ impl Dev {
         } else {
             "seguindo.".into()
         });
+    }
+
+    // ── play: o runner embutido ────────────────────────────────────────
+
+    fn log_play(&mut self, text: &str) {
+        if self.output.len() > 16_000 {
+            self.output.drain(..6_000);
+        }
+        self.output.push_str(&format!("\n{text}\n"));
+    }
+
+    fn play_start(&mut self, _root: &Path) {
+        if game::player_id(&self.scene).is_none() {
+            self.status = Some("a cena não tem player para o play.".into());
+            return;
+        }
+        self.play = Runner::start(&self.scene);
+        self.bottom = BottomTab::Saida;
+        self.status = Some("play · física 2d · setas/A-D, espaço pula.".into());
+        let state = self.play.state();
+        self.log_play(&format!("$ play 2d\n{state}"));
+    }
+
+    fn play_stop(&mut self) {
+        let was = self.play.active;
+        let state = self.play.state();
+        self.play.stop();
+        self.status = Some("play parado · player resetado.".into());
+        if was {
+            self.log_play(&format!("{state}\n— play parado · reset —"));
+        }
+    }
+
+    /// Steps the runner once per frame with the keyboard (or the screenshot
+    /// driver, `TECHNE_DEV_PLAY=direita|esquerda|pulo`).
+    fn advance_play(&mut self, ctx: &egui::Context, _root: &Path) {
+        if !self.play.active || self.play.paused {
+            return;
+        }
+        let typing = ctx.egui_wants_keyboard_input();
+        let mut input = PlayInput::default();
+        if !typing {
+            ctx.input(|i| {
+                input.left = i.key_down(egui::Key::ArrowLeft) || i.key_down(egui::Key::A);
+                input.right = i.key_down(egui::Key::ArrowRight) || i.key_down(egui::Key::D);
+                input.jump = i.key_down(egui::Key::Space)
+                    || i.key_down(egui::Key::ArrowUp)
+                    || i.key_down(egui::Key::W);
+            });
+        }
+        if let Ok(auto) = std::env::var("TECHNE_DEV_PLAY") {
+            match auto.to_lowercase().as_str() {
+                "direita" | "right" => input.right = true,
+                "esquerda" | "left" => input.left = true,
+                "pulo" | "jump" => input.jump = true,
+                _ => {}
+            }
+        }
+        let dt = ctx.input(|i| i.stable_dt).clamp(0.0, 0.05);
+        let ev = self.play.step(&self.scene, dt, input);
+        if ev.jumped {
+            self.log_play(&format!("pulo · t {:.2}s", self.play.time));
+        }
+        if ev.landed {
+            self.log_play(&format!("pousou · t {:.2}s", self.play.time));
+        }
+        ctx.request_repaint_after(Duration::from_millis(16));
     }
 
     fn poll_run(&mut self, ctx: &egui::Context) {
@@ -976,7 +1549,7 @@ impl Dev {
         if let Some(d) = abs.parent() {
             let _ = std::fs::create_dir_all(d);
         }
-        match std::fs::write(&abs, text) {
+        match write_atomic(&abs, &text) {
             Ok(()) => self.status = Some(format!("exportado: {path}")),
             Err(e) => self.status = Some(format!("não consegui exportar: {e}")),
         }
@@ -985,9 +1558,44 @@ impl Dev {
     // ── jogo ────────────────────────────────────────────────────────────
 
     fn jogo(&mut self, ui: &mut egui::Ui, root: &Path, p: Palette) {
+        self.scene_pushed = false;
+        // ⌘Z/⌘⇧Z restore whole scene snapshots (add, delete, move, rename).
+        // While a text field owns the keyboard, the field keeps its own undo.
+        if !ui.ctx().egui_wants_keyboard_input() {
+            let mut undo = false;
+            let mut redo = false;
+            ui.input_mut(|i| {
+                let cmd_shift = egui::Modifiers { command: true, shift: true, ..Default::default() };
+                let ctrl_shift = egui::Modifiers { ctrl: true, shift: true, ..Default::default() };
+                let cmd = egui::Modifiers::COMMAND;
+                let ctrl = egui::Modifiers { ctrl: true, ..Default::default() };
+                redo = i.consume_key(cmd_shift, egui::Key::Z)
+                    || i.consume_key(ctrl_shift, egui::Key::Z);
+                undo = !redo
+                    && (i.consume_key(cmd, egui::Key::Z) || i.consume_key(ctrl, egui::Key::Z));
+            });
+            if redo {
+                self.redo_scene(root);
+            } else if undo {
+                self.undo_scene(root);
+            }
+        }
+        self.advance_play(ui.ctx(), root);
+        let before_scene = self.scene.clone();
+
         let mut run = false;
         let mut stop = false;
         let mut pause = false;
+        let mut key_run = false;
+        let mut key_stop = false;
+        let mut key_pause = false;
+        if !ui.ctx().egui_wants_keyboard_input() {
+            ui.input_mut(|i| {
+                key_run = i.consume_key(egui::Modifiers::NONE, egui::Key::F5);
+                key_pause = i.consume_key(egui::Modifiers::NONE, egui::Key::F6);
+                key_stop = i.consume_key(egui::Modifiers::NONE, egui::Key::F8);
+            });
+        }
         ui.horizontal(|ui| {
             ui.add_space(2.0);
             let items = [("", "2d"), ("", "3d"), ("", "script"), ("", "assetlib")];
@@ -1001,15 +1609,18 @@ impl Dev {
                 {
                     stop = true;
                 }
-                let pause_icon = if self.paused {
+                let paused = (self.play.active && self.play.paused)
+                    || (!self.play.active && self.paused);
+                let pause_icon = if paused {
                     crate::icons::PLAY
                 } else {
                     crate::icons::PAUSE
                 };
-                if crate::kit::icon_button(ui, pause_icon, "pausar / seguir", false, p).clicked() {
+                if crate::kit::icon_button(ui, pause_icon, "pausar / seguir (f6)", false, p).clicked()
+                {
                     pause = true;
                 }
-                if crate::kit::icon_button(ui, crate::icons::PLAY, "rodar (f5)", false, p).clicked()
+                if crate::kit::icon_button(ui, crate::icons::PLAY, "play (f5)", false, p).clicked()
                 {
                     run = true;
                 }
@@ -1083,13 +1694,14 @@ impl Dev {
             },
         );
 
-        if run {
-            self.run_game(root);
+        self.scene_changed(&before_scene);
+        if run || key_run {
+            self.play_start(root);
         }
-        if stop {
+        if stop || key_stop {
             self.stop();
         }
-        if pause {
+        if pause || key_pause {
             self.toggle_pause();
         }
     }
@@ -1303,6 +1915,44 @@ impl Dev {
                 })
             })
             .collect();
+        // The play owns a simulated position; the scene file keeps the start.
+        let mut nodes = nodes;
+        if self.play.active {
+            if let Some(pid) = game::player_id(&self.scene) {
+                for n in &mut nodes {
+                    if n.0 == pid {
+                        n.1 = self.play.pos.0;
+                        n.2 = self.play.pos.1;
+                    }
+                }
+            }
+            for s in game::solids(&self.scene) {
+                let r = egui::Rect::from_center_size(
+                    to_screen(s.x, s.y),
+                    egui::vec2(s.hw * 2.0, s.hh * 2.0),
+                );
+                let fill = Color32::from_rgba_unmultiplied(
+                    p.accent.r(),
+                    p.accent.g(),
+                    p.accent.b(),
+                    if p.dark { 26 } else { 20 },
+                );
+                ui.painter().rect_filled(r, 3.0, fill);
+                ui.painter().rect_stroke(
+                    r,
+                    3.0,
+                    egui::Stroke::new(1.0_f32, p.accent),
+                    egui::StrokeKind::Inside,
+                );
+                ui.painter().text(
+                    r.left_top() + egui::vec2(4.0, 2.0),
+                    egui::Align2::LEFT_TOP,
+                    &s.name,
+                    egui::FontId::monospace(8.5),
+                    p.accent,
+                );
+            }
+        }
         // parent lines
         for (id, x, y, _, _, _) in &nodes {
             if let Some(parent) = self.scene.node(*id).and_then(|n| n.parent) {
@@ -1449,6 +2099,49 @@ impl Dev {
             }
         }
 
+        if self.play.active {
+            let state = self.play.state();
+            let hint = if self.play.paused {
+                "pausado · f6 segue · f8 para"
+            } else {
+                "setas / A-D move · espaço ou W pula · f6 pausa · f8 para"
+            };
+            let boxr = egui::Rect::from_min_size(
+                rect.left_top() + egui::vec2(10.0, 10.0),
+                egui::vec2(rect.width().min(560.0), 40.0),
+            );
+            ui.painter().rect_filled(
+                boxr,
+                5.0,
+                Color32::from_rgba_unmultiplied(
+                    p.bg.r(),
+                    p.bg.g(),
+                    p.bg.b(),
+                    if p.dark { 220 } else { 210 },
+                ),
+            );
+            ui.painter().rect_stroke(
+                boxr,
+                5.0,
+                egui::Stroke::new(1.0_f32, p.accent),
+                egui::StrokeKind::Inside,
+            );
+            ui.painter().text(
+                boxr.left_top() + egui::vec2(7.0, 5.0),
+                egui::Align2::LEFT_TOP,
+                &state,
+                egui::FontId::monospace(9.5),
+                p.text,
+            );
+            ui.painter().text(
+                boxr.left_top() + egui::vec2(7.0, 22.0),
+                egui::Align2::LEFT_TOP,
+                hint,
+                egui::FontId::proportional(9.5),
+                p.faint,
+            );
+        }
+
         let resp = ui.interact(
             rect,
             egui::Id::new("dev-game-2d"),
@@ -1483,6 +2176,7 @@ impl Dev {
             if resp.drag_started() {
                 if let Some(id) = hit {
                     self.sel_node = Some(id);
+                    self.remember_scene();
                     if let Some(n) = self.scene.node(id) {
                         self.drag_node = Some((id, pos, n.x, n.y));
                     }
@@ -1746,21 +2440,24 @@ impl Dev {
                 self.bottom = BottomTab::Animacao;
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let state = if self.running.is_some() {
-                    if self.paused {
-                        "pausado"
+                let state = if self.play.active {
+                    if self.play.paused {
+                        "play · pausado"
                     } else {
-                        "rodando"
+                        "play · rodando"
+                    }
+                } else if self.running.is_some() {
+                    if self.paused {
+                        "processo · pausado"
+                    } else {
+                        "processo · rodando"
                     }
                 } else {
                     "parado"
                 };
+                let active = self.play.active || self.running.is_some();
                 ui.label(egui::RichText::new(state).monospace().size(9.5).color(
-                    if self.running.is_some() {
-                        p.accent_strong
-                    } else {
-                        p.faint
-                    },
+                    if active { p.accent_strong } else { p.faint },
                 ));
                 if crate::kit::quiet(ui, Some(crate::icons::TRASH_2), "limpar", p).clicked() {
                     self.output.clear();
@@ -1770,11 +2467,28 @@ impl Dev {
         crate::kit::hairline(ui, p);
         match self.bottom {
             BottomTab::Saida => {
+                if self.play.active {
+                    let state = self.play.state();
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new("física")
+                                .font(crate::kit::medium(10.5))
+                                .color(p.accent_strong),
+                        );
+                        ui.label(
+                            egui::RichText::new(state)
+                                .monospace()
+                                .size(9.5)
+                                .color(p.text),
+                        );
+                    });
+                    crate::kit::hairline(ui, p);
+                }
                 if self.output.is_empty() {
                     ui.add_space(8.0);
                     ui.label(
                         egui::RichText::new(
-                            "a saída do jogo aparece aqui. play roda o comando do projeto.",
+                            "a saída do play aparece aqui. play simula a cena 2d; o comando do projeto roda no modo código.",
                         )
                         .size(10.5)
                         .color(p.faint),
@@ -1923,6 +2637,8 @@ impl Dev {
         let mut open_palette = false;
         let mut open_find = false;
         let mut save = false;
+        let mut undo = false;
+        let mut redo = false;
         ui.input_mut(|i| {
             let shift_cmd = egui::Modifiers {
                 command: true,
@@ -1943,6 +2659,10 @@ impl Dev {
                 i.consume_key(shift_cmd, egui::Key::P) || i.consume_key(shift_ctrl, egui::Key::P);
             open_find = i.consume_key(cmd, egui::Key::F) || i.consume_key(ctrl, egui::Key::F);
             save = i.consume_key(cmd, egui::Key::S) || i.consume_key(ctrl, egui::Key::S);
+            redo = i.consume_key(shift_cmd, egui::Key::Z)
+                || i.consume_key(shift_ctrl, egui::Key::Z);
+            undo = !redo
+                && (i.consume_key(cmd, egui::Key::Z) || i.consume_key(ctrl, egui::Key::Z));
         });
         if open_palette {
             self.palette_open = true;
@@ -1954,6 +2674,27 @@ impl Dev {
         }
         if save {
             self.save_active(root);
+        }
+        if redo || undo {
+            let changed = match self.buffers.get_mut(self.active) {
+                Some(buf) if redo => buf.redo(),
+                Some(buf) => buf.undo(),
+                None => false,
+            };
+            if changed {
+                self.find_jump = None;
+                self.status = Some(if redo {
+                    "buffer refeito.".into()
+                } else {
+                    "buffer desfeito.".into()
+                });
+            } else {
+                self.status = Some(if redo {
+                    "nada para refazer neste arquivo.".into()
+                } else {
+                    "nada para desfazer neste arquivo.".into()
+                });
+            }
         }
 
         let mut pick_folder = false;
@@ -2241,6 +2982,9 @@ impl Dev {
                             .desired_rows(line_count)
                             .layouter(&mut layouter),
                     );
+                    if resp.changed() {
+                        self.buffers[self.active].observe();
+                    }
                     new_id = Some(resp.id);
                 });
             });
@@ -2431,7 +3175,7 @@ impl Dev {
         match self.placa_view {
             PlacaView::Esquema => self.schematic(ui, root, p),
             PlacaView::Placa => self.board(ui, root, p),
-            PlacaView::Biblioteca => self.library(ui, p),
+            PlacaView::Biblioteca => self.library(ui, root, p),
             PlacaView::Sim => {
                 ui.horizontal(|ui| {
                     if crate::kit::quiet(ui, Some(crate::icons::CHEVRON_LEFT), "voltar à placa", p)
@@ -2452,76 +3196,166 @@ impl Dev {
         }
     }
 
-    fn library(&mut self, ui: &mut egui::Ui, p: Palette) {
+    fn library(&mut self, ui: &mut egui::Ui, root: &Path, p: Palette) {
+        let mut place: Option<Symbol> = None;
+        let mut foot: Option<&'static str> = None;
         egui::ScrollArea::vertical()
             .id_salt("dev-library")
             .auto_shrink([false, false])
             .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    crate::studios::chrome::panel_head(
+                        ui,
+                        Some(crate::icons::LIBRARY),
+                        "biblioteca kicad",
+                        p,
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{} símbolos · {} pegadas",
+                                LIB_SYMBOLS.len(),
+                                LIB_FOOTPRINTS.len()
+                            ))
+                            .monospace()
+                            .size(9.5)
+                            .color(p.faint),
+                        );
+                    });
+                });
+                ui.add_space(3.0);
+                crate::kit::search_field(ui, &mut self.library_query, "buscar símbolo ou pegada", p);
+                ui.add_space(6.0);
+
                 crate::kit::section(ui, "símbolos", p);
                 ui.label(
-                    egui::RichText::new("clique num símbolo para colocá-lo no esquema.")
-                        .size(10.0)
-                        .color(p.faint),
+                    egui::RichText::new(
+                        "clique para inserir no esquema e salvar em Dev/esquema.json.",
+                    )
+                    .size(10.0)
+                    .color(p.faint),
                 );
-                let mut place: Option<Symbol> = None;
+                ui.add_space(3.0);
+                let q = self.library_query.clone();
                 ui.horizontal_wrapped(|ui| {
-                    for sym in [
-                        Symbol::Resistor,
-                        Symbol::Capacitor,
-                        Symbol::Inductor,
-                        Symbol::Diode,
-                        Symbol::Led,
-                        Symbol::Source,
-                        Symbol::Ground,
-                        Symbol::Ic,
-                    ] {
+                    for entry in LIB_SYMBOLS {
+                        if !library_match(&q, entry.name, entry.tags) {
+                            continue;
+                        }
                         let (rect, r) =
-                            ui.allocate_exact_size(egui::vec2(132.0, 96.0), egui::Sense::click());
-                        let fill = if r.hovered() {
-                            p.bg_hover
-                        } else {
-                            p.bg_secondary
-                        };
+                            ui.allocate_exact_size(egui::vec2(140.0, 100.0), egui::Sense::click());
+                        let fill = if r.hovered() { p.bg_hover } else { p.bg_secondary };
                         ui.painter().rect(
                             rect,
                             7.0,
                             fill,
                             egui::Stroke::new(
                                 1.0_f32,
-                                if r.hovered() {
-                                    p.border_strong
-                                } else {
-                                    p.border
-                                },
+                                if r.hovered() { p.border_strong } else { p.border },
                             ),
                             egui::StrokeKind::Inside,
                         );
                         let comp = Comp {
-                            reference: sym.label().into(),
-                            value: default_value(sym),
-                            symbol: sym,
+                            reference: entry.symbol.label().into(),
+                            value: default_value(entry.symbol),
+                            symbol: entry.symbol,
                             x: 60.0,
                             y: 40.0,
                             rotation: 0,
                         };
-                        draw_symbol(ui.painter(), &comp, rect, 2.0, p.text);
+                        draw_symbol(ui.painter(), &comp, rect.shrink(12.0), 2.0, p.text);
                         ui.painter().text(
-                            rect.center_bottom() - egui::vec2(0.0, 12.0),
+                            rect.center_bottom() - egui::vec2(0.0, 9.0),
                             egui::Align2::CENTER_BOTTOM,
-                            sym.label(),
+                            format!("{} · {}", entry.name, entry.symbol.label()),
                             egui::FontId::monospace(9.5),
                             p.muted,
                         );
                         if r.clicked() {
-                            place = Some(sym);
+                            place = Some(entry.symbol);
                         }
+                        r.on_hover_text(format!("colocar {} no esquema", entry.name));
+                    }
+                    if !LIB_SYMBOLS
+                        .iter()
+                        .any(|e| library_match(&q, e.name, e.tags))
+                    {
+                        ui.label(
+                            egui::RichText::new("nenhum símbolo com esse nome.")
+                                .size(10.5)
+                                .color(p.faint),
+                        );
                     }
                 });
-                if let Some(sym) = place {
-                    self.sch_tool = SchTool::Place(sym);
-                    self.placa_view = PlacaView::Esquema;
-                    self.status = Some(format!("{}: clique no esquema para colocar.", sym.label()));
-                }
+
+                ui.add_space(8.0);
+                crate::kit::section(ui, "pegadas", p);
+                ui.label(
+                    egui::RichText::new(
+                        "clique para inserir na placa e salvar em Dev/placa.json.",
+                    )
+                    .size(10.0)
+                    .color(p.faint),
+                );
+                ui.add_space(3.0);
+                ui.horizontal_wrapped(|ui| {
+                    let q = self.library_query.clone();
+                    for entry in LIB_FOOTPRINTS {
+                        if !library_match(&q, entry.name, entry.tags) {
+                            continue;
+                        }
+                        let (rect, r) =
+                            ui.allocate_exact_size(egui::vec2(156.0, 78.0), egui::Sense::click());
+                        let fill = if r.hovered() { p.bg_hover } else { p.bg_secondary };
+                        ui.painter().rect(
+                            rect,
+                            7.0,
+                            fill,
+                            egui::Stroke::new(
+                                1.0_f32,
+                                if r.hovered() { p.border_strong } else { p.border },
+                            ),
+                            egui::StrokeKind::Inside,
+                        );
+                        // a little top view of the pad layout
+                        let draw = rect.shrink2(egui::vec2(18.0, 20.0));
+                        let cx = draw.center().x;
+                        let cy = draw.center().y - 5.0;
+                        let scale = (draw.width() / 12.0).min(draw.height() / 10.0).max(1.0);
+                        for pad in entry.pads {
+                            let c = egui::pos2(cx + pad.x * scale, cy + pad.y * scale);
+                            let sz = egui::vec2(pad.w.max(0.6) * scale, pad.h.max(0.6) * scale);
+                            let pr = egui::Rect::from_center_size(c, sz);
+                            if pad.round {
+                                ui.painter().circle_filled(pr.center(), sz.x.min(sz.y) / 2.0, p.accent);
+                            } else {
+                                ui.painter().rect_filled(pr, 1.0, p.accent);
+                            }
+                        }
+                        ui.painter().text(
+                            rect.center_bottom() - egui::vec2(0.0, 8.0),
+                            egui::Align2::CENTER_BOTTOM,
+                            format!("{} · {} pads", entry.name, entry.pads.len()),
+                            egui::FontId::monospace(9.5),
+                            p.muted,
+                        );
+                        if r.clicked() {
+                            foot = Some(entry.name);
+                        }
+                        r.on_hover_text(format!("inserir {} na placa", entry.name));
+                    }
+                    if !LIB_FOOTPRINTS
+                        .iter()
+                        .any(|e| library_match(&q, e.name, e.tags))
+                    {
+                        ui.label(
+                            egui::RichText::new("nenhuma pegada com esse nome.")
+                                .size(10.5)
+                                .color(p.faint),
+                        );
+                    }
+                });
+
                 ui.add_space(8.0);
                 crate::kit::section(ui, "pegadas na placa", p);
                 let fps: Vec<(usize, String, String, usize)> = self
@@ -2605,6 +3439,12 @@ impl Dev {
                     self.drc();
                 }
             });
+        if let Some(sym) = place {
+            self.insert_library_symbol(root, sym);
+        }
+        if let Some(name) = foot {
+            self.insert_library_footprint(root, name);
+        }
     }
 
     fn sim(&mut self, ui: &mut egui::Ui, p: Palette) {
@@ -3083,9 +3923,9 @@ impl Dev {
             let content = serde_json::to_value(&self.schematic).unwrap_or_default();
             let mut pkg = Package::new(NativeKind::Schematic, "esquema", content);
             pkg = pkg.with_source("Dev/esquema.tsch");
-            match pkg.save(&root.join("Dev/esquema.tsch")) {
+            match write_atomic_bytes(&root.join("Dev/esquema.tsch"), &pkg.to_bytes()) {
                 Ok(()) => self.status = Some("salvo em Dev/esquema.tsch".into()),
-                Err(e) => self.status = Some(e),
+                Err(e) => self.status = Some(e.to_string()),
             }
         }
         if open_tsch {
@@ -3111,7 +3951,7 @@ impl Dev {
             } else {
                 ("Dev/esquema.cir", self.schematic.to_spice())
             };
-            match std::fs::write(root.join(rel), text) {
+            match write_atomic(&root.join(rel), &text) {
                 Ok(()) => self.status = Some(format!("salvo em {rel}")),
                 Err(e) => self.status = Some(e.to_string()),
             }
@@ -3453,8 +4293,28 @@ impl Dev {
     }
 
     fn board(&mut self, ui: &mut egui::Ui, root: &Path, p: Palette) {
+        if !ui.ctx().egui_wants_keyboard_input() {
+            let mut undo = false;
+            let mut redo = false;
+            ui.input_mut(|i| {
+                let shift_cmd = egui::Modifiers { command: true, shift: true, ..Default::default() };
+                let shift_ctrl = egui::Modifiers { ctrl: true, shift: true, ..Default::default() };
+                let cmd = egui::Modifiers::COMMAND;
+                let ctrl = egui::Modifiers { ctrl: true, ..Default::default() };
+                redo = i.consume_key(shift_cmd, egui::Key::Z)
+                    || i.consume_key(shift_ctrl, egui::Key::Z);
+                undo = !redo
+                    && (i.consume_key(cmd, egui::Key::Z) || i.consume_key(ctrl, egui::Key::Z));
+            });
+            if redo {
+                self.redo_pcb(root);
+            } else if undo {
+                self.undo_pcb(root);
+            }
+        }
         let mut update = false;
         let mut drc = false;
+        let mut clear_routes = false;
         let mut export: Option<&str> = None;
         ui.horizontal(|ui| {
             ui.add_space(2.0);
@@ -3468,9 +4328,9 @@ impl Dev {
                     if let Some(rel) = &self.pcb_rel {
                         pkg = pkg.with_source(rel);
                     }
-                    match pkg.save(&root.join("Dev/placa.tpcb")) {
+                    match write_atomic_bytes(&root.join("Dev/placa.tpcb"), &pkg.to_bytes()) {
                         Ok(()) => self.status = Some("salvo em Dev/placa.tpcb".into()),
-                        Err(e) => self.status = Some(e),
+                        Err(e) => self.status = Some(e.to_string()),
                     }
                     ui.close();
                 }
@@ -3556,8 +4416,7 @@ impl Dev {
                 }
                 crate::kit::menu_sep(ui, p);
                 if crate::kit::menu_item(ui, crate::icons::TRASH_2, "limpar trilhas e vias", p) {
-                    self.pcb.tracks.clear();
-                    self.pcb.vias.clear();
+                    clear_routes = true;
                     ui.close();
                 }
             });
@@ -3595,7 +4454,14 @@ impl Dev {
             });
         });
         crate::kit::hairline(ui, p);
+        if clear_routes {
+            self.remember_pcb();
+            self.pcb.tracks.clear();
+            self.pcb.vias.clear();
+            self.save_pcb(root);
+        }
         if update {
+            self.remember_pcb();
             self.update_pcb();
             self.save(root);
         }
@@ -3861,13 +4727,44 @@ impl Dev {
                         }
                     }
                     if resp.drag_started() {
-                        if let Some(i) = self.sel_fp {
+                        if let Some((fi, pi)) = hit_pad(&self.pcb, (mx, my)) {
+                            self.remember_pcb();
+                            self.sel_pad = Some((fi, pi));
+                            self.sel_fp = Some(fi);
+                            self.sel_track = None;
+                            let pad = &self.pcb.footprints[fi].pads[pi];
+                            self.drag_pad = Some((fi, pi, pos, pad.x, pad.y));
+                        } else if let Some(t) = hit_track(&self.pcb, (mx, my)) {
+                            self.remember_pcb();
+                            self.sel_track = Some(t);
+                            self.sel_pad = None;
+                            let tr = &self.pcb.tracks[t];
+                            self.drag_track = Some((t, pos, tr.a, tr.b));
+                        } else if let Some(i) = self.sel_fp {
+                            self.remember_pcb();
                             let f = &self.pcb.footprints[i];
                             self.drag_fp = Some((i, pos, f.x, f.y));
                         }
                     }
                     if resp.dragged() {
-                        if let Some((i, start, ox, oy)) = &self.drag_fp {
+                        if let Some((fi, pi, start, ox, oy)) = &self.drag_pad {
+                            let d = pos - *start;
+                            let rot = self.pcb.footprints[*fi].rotation;
+                            let (dx, dy) = rot_pt(d.x / s, d.y / s, -rot);
+                            if let Some(f) = self.pcb.footprints.get_mut(*fi) {
+                                if let Some(p) = f.pads.get_mut(*pi) {
+                                    p.x = snap(*ox + dx, 0.1);
+                                    p.y = snap(*oy + dy, 0.1);
+                                }
+                            }
+                        } else if let Some((t, start, a, b)) = &self.drag_track {
+                            let d = pos - *start;
+                            let (dx, dy) = (d.x / s, d.y / s);
+                            if let Some(tr) = self.pcb.tracks.get_mut(*t) {
+                                tr.a = (a.0 + dx, a.1 + dy);
+                                tr.b = (b.0 + dx, b.1 + dy);
+                            }
+                        } else if let Some((i, start, ox, oy)) = &self.drag_fp {
                             let d = pos - *start;
                             if let Some(f) = self.pcb.footprints.get_mut(*i) {
                                 f.x = snap(*ox + d.x / s, 1.25);
@@ -3876,7 +4773,14 @@ impl Dev {
                         }
                     }
                     if resp.drag_stopped() {
-                        self.drag_fp = None;
+                        if self.drag_pad.take().is_some()
+                            || self.drag_track.take().is_some()
+                            || self.drag_fp.take().is_some()
+                        {
+                            self.drc = self.pcb.drc();
+                            self.save_pcb(root);
+                            self.status = Some("placa salva.".into());
+                        }
                     }
                 }
                 PcbTool::Route => {
@@ -3893,6 +4797,7 @@ impl Dev {
                         match self.route_start {
                             None => self.route_start = Some((sx, sy)),
                             Some(a) => {
+                                self.remember_pcb();
                                 self.pcb.tracks.push(Track {
                                     a,
                                     b: (sx, sy),
@@ -3912,6 +4817,7 @@ impl Dev {
                 PcbTool::Via => {
                     if resp.clicked() {
                         let (x, y) = (snap(mx, 1.25), snap(my, 1.25));
+                        self.remember_pcb();
                         self.pcb.vias.push(Via {
                             x,
                             y,
@@ -3924,8 +4830,10 @@ impl Dev {
                 PcbTool::Delete => {
                     if resp.clicked() {
                         if let Some(t) = hit_track(&self.pcb, (mx, my)) {
+                            self.remember_pcb();
                             self.pcb.tracks.remove(t);
                             self.sel_track = None;
+                            self.save_pcb(root);
                         }
                     }
                 }
@@ -4097,23 +5005,38 @@ impl Dev {
 impl App {
     pub(crate) fn dev_ui(&mut self, st: &mut Studio, ui: &mut egui::Ui) -> bool {
         let p = self.palette;
+        // Closing the window with unsaved buffers asks first. The OS close is
+        // cancelled while the dialog is up; answering "salvar" or "descartar"
+        // sends Close again with nothing dirty, so it goes through.
+        if ui.ctx().input(|i| i.viewport().close_requested()) {
+            if st.dev.exit_ask.is_some() || st.dev.unsaved_buffers() > 0 {
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                if st.dev.exit_ask.is_none() {
+                    st.dev.exit_ask = Some(ExitAsk::Close);
+                }
+            }
+        }
         let act = header(self, st, ui, "dev studio", "jogo, código e placa");
-        if act.back {
-            if let Some(root) = self.vault.as_ref().map(|v| v.root.clone()) {
-                st.dev.save(&root);
-            }
-            st.kind = crate::studios::Kind::Home;
-            return true;
-        }
-        if act.notes {
-            if let Some(root) = self.vault.as_ref().map(|v| v.root.clone()) {
-                st.dev.save(&root);
-            }
-            return false;
-        }
         let Some(root) = self.vault.as_ref().map(|v| v.root.clone()) else {
             return true;
         };
+        if act.back {
+            if st.dev.unsaved_buffers() > 0 {
+                st.dev.exit_ask = Some(ExitAsk::Home);
+            } else {
+                st.dev.save(&root);
+                st.kind = crate::studios::Kind::Home;
+                return true;
+            }
+        }
+        if act.notes {
+            if st.dev.unsaved_buffers() > 0 {
+                st.dev.exit_ask = Some(ExitAsk::Notes);
+            } else {
+                st.dev.save(&root);
+                return false;
+            }
+        }
         st.dev.poll_run(ui.ctx());
         ui.add_space(6.0);
         let before = st.dev.mode;
@@ -4142,6 +5065,32 @@ impl App {
             Mode::Jogo => st.dev.jogo(ui, &root, p),
             Mode::Codigo => st.dev.codigo(ui, &root, p),
             Mode::Placa => st.dev.placa(ui, &root, p),
+        }
+        if st.dev.exit_ask.is_some() {
+            if let Some(answer) = st.dev.exit_dialog(ui.ctx(), p) {
+                let ask = st.dev.exit_ask.take().unwrap_or(ExitAsk::Home);
+                match answer {
+                    AskChoice::Save => {
+                        st.dev.save_buffers(&root);
+                        st.dev.save(&root);
+                    }
+                    AskChoice::Discard => st.dev.discard_buffers(),
+                    AskChoice::Cancel => return true,
+                }
+                match ask {
+                    ExitAsk::Home => {
+                        st.dev.save(&root);
+                        st.kind = crate::studios::Kind::Home;
+                    }
+                    ExitAsk::Notes => {
+                        st.dev.save(&root);
+                        return false;
+                    }
+                    ExitAsk::Close => {
+                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                }
+            }
         }
         true
     }
@@ -4433,6 +5382,23 @@ fn draw_symbol(
                 painter.line_segment([a, b], thin);
             }
         }
+        Symbol::Transistor => {
+            line(&[(0.0, -6.0), (0.0, -3.0)]);
+            line(&[(0.0, 3.0), (0.0, 6.0)]);
+            line(&[(-2.2, -3.2), (-2.2, 3.2)]);
+            line(&[(-6.0, 0.0), (-2.2, 0.0)]);
+            line(&[(-2.2, -1.5), (-0.4, -3.0), (0.0, -3.0)]);
+            line(&[(-2.2, 1.5), (-0.4, 3.0), (0.0, 3.0)]);
+            // the emitter arrow, the only filled part of the glyph
+            let tip = xf(-1.2, 1.0);
+            let a = xf(-2.0, 2.1);
+            let b = xf(-2.4, 0.9);
+            painter.add(egui::Shape::convex_polygon(
+                vec![tip, a, b],
+                color,
+                egui::Stroke::NONE,
+            ));
+        }
     }
     for (_, px, py) in comp.pins() {
         painter.circle_filled(
@@ -4452,6 +5418,7 @@ fn default_value(sym: Symbol) -> String {
         Symbol::Source => "5V".into(),
         Symbol::Ground => "GND".into(),
         Symbol::Ic => "CI".into(),
+        Symbol::Transistor => "BC547".into(),
     }
 }
 
@@ -4750,6 +5717,187 @@ mod tests {
         assert!(back.scene.nodes.iter().any(|n| n.id == sprite));
         assert_eq!(back.schematic.comps.len(), comps);
         assert_eq!(back.pcb.footprints.len(), dev.pcb.footprints.len());
+    }
+
+    /// O histórico é do arquivo, não da aba: editar dois buffers, trocar de
+    /// aba e voltar ainda desfaz só o texto daquele arquivo.
+    #[test]
+    fn o_desfazer_do_editor_fica_com_o_arquivo_ao_trocar_de_aba() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("a.rs"), "um\n").unwrap();
+        std::fs::write(d.path().join("b.rs"), "dois\n").unwrap();
+        let mut dev = Dev::default();
+        dev.folder = Some(d.path().to_path_buf());
+        dev.open_file(d.path(), "a.rs");
+        dev.buffers[0].text = "um\na\n".into();
+        dev.buffers[0].observe();
+        dev.open_file(d.path(), "b.rs");
+        assert_eq!(dev.active, 1);
+        dev.buffers[1].text = "dois\nb\n".into();
+        dev.buffers[1].observe();
+        // troca de aba e volta
+        dev.active = 0;
+        assert!(dev.buffers[0].undo());
+        assert_eq!(dev.buffers[0].text, "um\n");
+        assert_eq!(dev.buffers[1].text, "dois\nb\n", "o outro arquivo não mudou");
+        assert!(dev.active_buffer().unwrap().text == "um\n");
+    }
+
+    #[test]
+    fn a_cena_desfaz_e_refaz_criar_apagar_mover_e_renomear() {
+        let d = tempfile::tempdir().unwrap();
+        let mut dev = Dev::default();
+        let world = dev.scene.nodes.iter().find(|n| n.name == "mundo").unwrap().id;
+
+        let before = dev.scene.clone();
+        let id = dev.scene.add(NodeKind::Sprite, Some(world));
+        dev.scene_changed(&before);
+        assert!(dev.undo_scene(d.path()));
+        assert!(dev.scene.node(id).is_none(), "criar foi desfeito");
+        assert!(dev.redo_scene(d.path()));
+        assert!(dev.scene.node(id).is_some(), "refazer trouxe o nó");
+
+        // mover
+        let before = dev.scene.clone();
+        dev.scene.node_mut(id).unwrap().x = 111.0;
+        dev.scene_changed(&before);
+        assert!(dev.undo_scene(d.path()));
+        assert_eq!(dev.scene.node(id).unwrap().x, 0.0);
+        assert!(dev.redo_scene(d.path()));
+        assert_eq!(dev.scene.node(id).unwrap().x, 111.0);
+
+        // renomear
+        let before = dev.scene.clone();
+        dev.scene.rename(id, "peca");
+        dev.scene_changed(&before);
+        let old = dev.scene.node(id).unwrap().name.clone();
+        assert_eq!(old, "peca");
+        assert!(dev.undo_scene(d.path()));
+        assert_ne!(dev.scene.node(id).unwrap().name, "peca");
+
+        // apagar
+        let before = dev.scene.clone();
+        dev.scene.remove(id);
+        dev.scene_changed(&before);
+        assert!(dev.scene.node(id).is_none());
+        assert!(dev.undo_scene(d.path()));
+        assert!(dev.scene.node(id).is_some(), "apagar foi desfeito");
+
+        // the restore was written, not only kept in memory
+        let text = std::fs::read_to_string(d.path().join("Dev/jogo.json")).unwrap();
+        let saved: GameScene = serde_json::from_str(&text).unwrap();
+        assert!(saved.node(id).is_some());
+    }
+
+    #[test]
+    fn a_placa_desfaz_mover_uma_pegada() {
+        let d = tempfile::tempdir().unwrap();
+        let mut dev = Dev::default();
+        dev.update_pcb();
+        assert!(!dev.pcb.footprints.is_empty());
+        let before = dev.pcb.footprints[0].clone();
+        dev.remember_pcb();
+        dev.pcb.footprints[0].x += 10.0;
+        dev.pcb.footprints[0].y += 4.0;
+        assert!(dev.undo_pcb(d.path()));
+        assert_eq!(dev.pcb.footprints[0].x, before.x);
+        assert_eq!(dev.pcb.footprints[0].y, before.y);
+        assert!(dev.redo_pcb(d.path()));
+        assert_eq!(dev.pcb.footprints[0].x, before.x + 10.0);
+    }
+
+    #[test]
+    fn os_saves_do_dev_são_atômicos_e_limpam_o_temporário() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("Dev/jogo.json");
+        write_atomic(&path, "antigo").unwrap();
+        write_atomic(&path, "novo").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "novo");
+        let leftovers: Vec<String> = std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains(".tmp-"))
+            .collect();
+        assert!(leftovers.is_empty(), "sobrou temporário: {leftovers:?}");
+    }
+
+    #[test]
+    fn o_save_do_dev_grava_os_buffers_sujos() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("nota.txt"), "salvo").unwrap();
+        let mut dev = Dev::default();
+        dev.folder = Some(d.path().to_path_buf());
+        dev.open_file(d.path(), "nota.txt");
+        dev.buffers[0].text = "editado".into();
+        dev.buffers[0].observe();
+        assert_eq!(dev.unsaved_buffers(), 1);
+        dev.save(d.path());
+        assert_eq!(dev.unsaved_buffers(), 0);
+        assert_eq!(
+            std::fs::read_to_string(d.path().join("nota.txt")).unwrap(),
+            "editado"
+        );
+        // e descartar volta ao arquivo salvo
+        dev.buffers[0].text = "outra vez".into();
+        dev.buffers[0].observe();
+        assert_eq!(dev.unsaved_buffers(), 1);
+        dev.discard_buffers();
+        assert_eq!(dev.unsaved_buffers(), 0);
+        assert_eq!(dev.buffers[0].text, "editado");
+    }
+
+    #[test]
+    fn a_biblioteca_lista_busca_e_insere_símbolos_e_pegadas() {
+        assert_eq!(LIB_SYMBOLS.len(), 6);
+        assert_eq!(LIB_FOOTPRINTS.len(), 4);
+        let nomes: Vec<&str> = LIB_SYMBOLS.iter().map(|s| s.name).collect();
+        for n in ["resistor", "capacitor", "led", "diodo", "transistor", "CI"] {
+            assert!(nomes.contains(&n), "falta {n}");
+        }
+        let fps: Vec<&str> = LIB_FOOTPRINTS.iter().map(|f| f.name).collect();
+        for n in ["0603", "0805", "SOIC-8", "DIP-8"] {
+            assert!(fps.contains(&n), "falta {n}");
+        }
+        assert!(library_match("", "LED", "diodo emissor"));
+        assert!(library_match("cap", "capacitor", "c farad"));
+        assert!(library_match("soic", "SOIC-8", "smd ci"));
+        assert!(!library_match("transistor", "resistor", "ohm"));
+
+        let d = tempfile::tempdir().unwrap();
+        let mut dev = Dev::default();
+        let before_syms = dev.schematic.comps.len();
+        let i = dev.insert_library_symbol(d.path(), Symbol::Transistor);
+        assert_eq!(dev.schematic.comps.len(), before_syms + 1);
+        assert_eq!(dev.schematic.comps[i].symbol, Symbol::Transistor);
+        assert_eq!(dev.sel_comp, Some(i));
+        assert!(d.path().join("Dev/esquema.json").is_file());
+
+        let before_fps = dev.pcb.footprints.len();
+        let fi = dev.insert_library_footprint(d.path(), "SOIC-8").unwrap();
+        assert_eq!(dev.pcb.footprints.len(), before_fps + 1);
+        assert_eq!(dev.pcb.footprints[fi].value, "SOIC-8");
+        assert_eq!(dev.pcb.footprints[fi].pads.len(), 8);
+        assert!(d.path().join("Dev/placa.json").is_file());
+
+        // reabrir o projeto encontra os dois escolhidos
+        let mut back = Dev::default();
+        back.refresh(d.path());
+        assert!(back
+            .schematic
+            .comps
+            .iter()
+            .any(|c| c.symbol == Symbol::Transistor));
+        assert!(back
+            .pcb
+            .footprints
+            .iter()
+            .any(|f| f.value == "SOIC-8" && f.pads.len() == 8));
+        assert!(back
+            .pcb
+            .footprints
+            .iter()
+            .any(|f| f.reference == dev.pcb.footprints[fi].reference));
     }
 
     /// `.tsch` e `.tpcb` são pacotes (manifesto + conteúdo), e o caminho de

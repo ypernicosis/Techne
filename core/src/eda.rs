@@ -18,6 +18,7 @@ pub enum Symbol {
     Source,
     Ground,
     Ic,
+    Transistor,
 }
 
 impl Symbol {
@@ -31,6 +32,7 @@ impl Symbol {
             Symbol::Source => "V",
             Symbol::Ground => "GND",
             Symbol::Ic => "U",
+            Symbol::Transistor => "Q",
         }
     }
 
@@ -41,6 +43,7 @@ impl Symbol {
             Symbol::Source => &[(1, 0.0, -6.0), (2, 0.0, 6.0)],
             Symbol::Ground => &[(1, 0.0, 0.0)],
             Symbol::Ic => &[(1, -10.0, -5.0), (2, -10.0, 5.0), (3, 10.0, -5.0), (4, 10.0, 5.0)],
+            Symbol::Transistor => &[(1, 0.0, -6.0), (2, -6.0, 0.0), (3, 0.0, 6.0)],
         }
     }
 
@@ -222,7 +225,7 @@ impl Schematic {
                 Symbol::Diode => { let _ = writeln!(out, "D{} {} {} DMOD", c.reference, node(c, 1), node(c, 2)); }
                 Symbol::Led => { let _ = writeln!(out, "D{} {} {} LED", c.reference, node(c, 1), node(c, 2)); }
                 Symbol::Source => { let _ = writeln!(out, "V{} {} {} {}", c.reference, node(c, 1), node(c, 2), c.value); }
-                Symbol::Ground | Symbol::Ic => {}
+                Symbol::Ground | Symbol::Ic | Symbol::Transistor => {}
             }
         }
         out.push_str(".model DMOD D\n.model LED D\n.end\n");
@@ -249,6 +252,7 @@ fn default_value(s: Symbol) -> &'static str {
         Symbol::Source => "5V",
         Symbol::Ground => "GND",
         Symbol::Ic => "IC",
+        Symbol::Transistor => "BC547",
     }
 }
 
@@ -302,7 +306,7 @@ impl Layer {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Pad {
     pub number: String,
     pub net: String,
@@ -322,7 +326,7 @@ fn pad_size() -> f32 {
     1.8
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Footprint {
     pub reference: String,
     #[serde(default)]
@@ -342,7 +346,7 @@ impl Footprint {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Track {
     pub a: (f32, f32),
     pub b: (f32, f32),
@@ -358,7 +362,7 @@ fn track_width() -> f32 {
     0.25
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Via {
     pub x: f32,
     pub y: f32,
@@ -372,7 +376,7 @@ pub struct Via {
 fn via_size() -> f32 { 0.8 }
 fn via_drill() -> f32 { 0.4 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Pcb {
     pub name: String,
     pub width: f32,
@@ -502,8 +506,10 @@ impl Pcb {
 
     pub fn save(&self, root: &std::path::Path, rel: &str) -> Result<(), String> {
         let p = root.join(rel);
-        if let Some(d) = p.parent() { std::fs::create_dir_all(d).map_err(|e| e.to_string())?; }
-        std::fs::write(p, serde_json::to_string_pretty(self).map_err(|e| e.to_string())?).map_err(|e| e.to_string())
+        let text = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
+        // tempfile + rename in the same folder: a save that dies halfway
+        // leaves the old board intact (bug b6).
+        crate::vault::write_atomic(&p, &text).map_err(|e| e.to_string())
     }
 
     /// A KiCad 8-compatible board: footprints, pads, segments, vias and the

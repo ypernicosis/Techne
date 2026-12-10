@@ -46,12 +46,24 @@ impl Lang {
     }
 }
 
+/// How many edits one buffer keeps. Enough for an afternoon; the snapshots are
+/// strings, so the cost is bounded by the file, not by the history depth.
+const UNDO_LIMIT: usize = 256;
+
 /// One open file in the code workspace.
+///
+/// The undo history belongs to the buffer, not to the editor widget: closing
+/// the tab (or switching to the game/board and back) keeps `⌘Z` working on the
+/// text that was typed there. `last` is the text as the editor left it last
+/// frame, so a change is recorded once per edit, not once per keystroke.
 #[derive(Clone, Debug)]
 pub struct Buffer {
     pub rel: String,
     pub text: String,
     pub saved: String,
+    undo: Vec<String>,
+    redo: Vec<String>,
+    last: String,
 }
 
 impl Buffer {
@@ -59,7 +71,10 @@ impl Buffer {
         Buffer {
             rel: rel.into(),
             saved: text.clone(),
+            last: text.clone(),
             text,
+            undo: Vec::new(),
+            redo: Vec::new(),
         }
     }
 
@@ -69,6 +84,60 @@ impl Buffer {
 
     pub fn mark_saved(&mut self) {
         self.saved = self.text.clone();
+    }
+
+    /// Called after the editor drew the buffer: if the text changed since the
+    /// previous frame, that previous text is one undo step.
+    pub fn observe(&mut self) {
+        if self.text == self.last {
+            return;
+        }
+        if self.undo.len() >= UNDO_LIMIT {
+            self.undo.remove(0);
+        }
+        self.undo.push(self.last.clone());
+        self.redo.clear();
+        self.last = self.text.clone();
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.undo.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.redo.is_empty()
+    }
+
+    pub fn undo(&mut self) -> bool {
+        let Some(prev) = self.undo.pop() else {
+            return false;
+        };
+        self.redo.push(self.text.clone());
+        self.text = prev;
+        self.last = self.text.clone();
+        true
+    }
+
+    pub fn redo(&mut self) -> bool {
+        let Some(next) = self.redo.pop() else {
+            return false;
+        };
+        if self.undo.len() >= UNDO_LIMIT {
+            self.undo.remove(0);
+        }
+        self.undo.push(self.text.clone());
+        self.text = next;
+        self.last = self.text.clone();
+        true
+    }
+
+    /// Throws the unsaved edit away and forgets the history that could bring
+    /// it back (used by the "descartar" door of the exit dialog).
+    pub fn discard_changes(&mut self) {
+        self.text = self.saved.clone();
+        self.last = self.text.clone();
+        self.undo.clear();
+        self.redo.clear();
     }
 }
 
@@ -526,6 +595,64 @@ mod tests {
             .sections
             .iter()
             .any(|s| s.format.color == palette().accent_strong));
+    }
+
+    #[test]
+    fn o_buffer_desfaz_e_refaz_a_propria_edicao() {
+        let mut b = Buffer::new("a.rs", "um\n".into());
+        b.text = "um\ndois\n".into();
+        b.observe();
+        b.text = "um\ndois\ntres\n".into();
+        b.observe();
+        assert!(b.dirty());
+        assert_eq!(b.text, "um\ndois\ntres\n");
+
+        assert!(b.undo());
+        assert_eq!(b.text, "um\ndois\n");
+        assert!(b.undo());
+        assert_eq!(b.text, "um\n");
+        assert!(!b.undo());
+        assert!(b.can_redo());
+
+        assert!(b.redo());
+        assert_eq!(b.text, "um\ndois\n");
+        assert!(b.redo());
+        assert_eq!(b.text, "um\ndois\ntres\n");
+        assert!(!b.redo());
+
+        // a new edit after undoing drops the redo branch
+        assert!(b.undo());
+        b.text = "um\ndois\noutro\n".into();
+        b.observe();
+        assert!(!b.can_redo());
+    }
+
+    #[test]
+    fn os_dois_arquivos_tem_historicos_independentes() {
+        let mut a = Buffer::new("a.rs", "a".into());
+        let mut b = Buffer::new("b.rs", "b".into());
+        a.text = "a1".into();
+        a.observe();
+        b.text = "b1".into();
+        b.observe();
+        assert!(a.undo());
+        assert_eq!(a.text, "a");
+        assert_eq!(b.text, "b1", "desfazer em um arquivo não toca o outro");
+        assert!(b.undo());
+        assert_eq!(b.text, "b");
+        assert!(a.can_redo());
+    }
+
+    #[test]
+    fn descartar_volta_ao_salvo_e_limpa_o_historico() {
+        let mut b = Buffer::new("a.rs", "salvo".into());
+        b.text = "editado".into();
+        b.observe();
+        b.discard_changes();
+        assert_eq!(b.text, "salvo");
+        assert!(!b.dirty());
+        assert!(!b.can_undo());
+        assert!(!b.can_redo());
     }
 
     #[test]
